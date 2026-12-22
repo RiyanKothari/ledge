@@ -38,109 +38,6 @@ pub const SIDE_MARGIN: i32 = 12;
 const CALLBACK: u32 = WM_APP + 0x51;
 
 static BAR: AtomicIsize = AtomicIsize::new(0);
-/// A plain window under the dock that only blurs what's behind it ("frost").
-/// It's a hair smaller than the pill, so its (unavoidably square-ish) region
-/// edge hides under the dock's smooth, anti-aliased rim.
-static FROST: AtomicIsize = AtomicIsize::new(0);
-static FROST_SIZE: std::sync::Mutex<(i32, i32)> = std::sync::Mutex::new((0, 0));
-/// The frost's tint, 0xAABBGGRR — set by the dock page from the chosen style.
-static FROST_COLOR: AtomicU32 = AtomicU32::new(0x26FFFFFF);
-/// 4 = acrylic frost; 3 = the light, clear blur Liquid uses.
-static FROST_STATE: AtomicU32 = AtomicU32::new(4);
-
-/// Retints the frost behind the dock (live while you try styles in Settings).
-pub fn set_frost_color(color: u32, state: u32) {
-    let state = if state == 3 { 3 } else { 4 };
-    let same = FROST_COLOR.swap(color, Ordering::SeqCst) == color && FROST_STATE.swap(state, Ordering::SeqCst) == state;
-    if same {
-        return;
-    }
-    if let Some(f) = frost() {
-        crate::flyout::blur_behind(f, state, color);
-    }
-}
-
-fn frost() -> Option<HWND> {
-    let raw = FROST.load(Ordering::SeqCst);
-    (raw != 0).then(|| HWND(raw as *mut _))
-}
-
-unsafe extern "system" fn frost_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    unsafe { windows::Win32::UI::WindowsAndMessaging::DefWindowProcW(h, msg, wp, lp) }
-}
-
-/// Creates the frost window and makes the dock its owned window, so the dock
-/// always stays directly above it.
-fn create_frost(dock: HWND) {
-    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-    use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, GWLP_HWNDPARENT, RegisterClassExW, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
-    };
-    unsafe {
-        let Ok(inst) = GetModuleHandleW(None) else { return };
-        let class = w!("LedgeDockFrost");
-        let wc = WNDCLASSEXW {
-            cbSize: size_of::<WNDCLASSEXW>() as u32,
-            lpfnWndProc: Some(frost_proc),
-            hInstance: inst.into(),
-            lpszClassName: class,
-            ..Default::default()
-        };
-        RegisterClassExW(&wc);
-        let Ok(h) = CreateWindowExW(
-            WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_TOPMOST,
-            class,
-            w!(""),
-            WS_POPUP,
-            0,
-            0,
-            10,
-            10,
-            None,
-            None,
-            Some(inst.into()),
-            None,
-        ) else {
-            return;
-        };
-        crate::flyout::blur_behind(h, FROST_STATE.load(Ordering::SeqCst), FROST_COLOR.load(Ordering::SeqCst));
-        // Windows' own rounded corners (the blur ignores window regions). No border
-        // line: that thin grey outline is what showed past the pill's ends. Its soft
-        // shadow stays, as the dock's drop shadow.
-        {
-            use windows::Win32::Graphics::Dwm::{DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute};
-            let pref = DWMWCP_ROUND;
-            let _ = DwmSetWindowAttribute(h, DWMWA_WINDOW_CORNER_PREFERENCE, &pref as *const _ as *const _, size_of_val(&pref) as u32);
-            let none = DWMWA_COLOR_NONE;
-            let _ = DwmSetWindowAttribute(h, DWMWA_BORDER_COLOR, &none as *const _ as *const _, size_of_val(&none) as u32);
-        }
-        FROST.store(h.0 as isize, Ordering::SeqCst);
-        SetWindowLongPtrW(dock, GWLP_HWNDPARENT, h.0 as isize);
-    }
-}
-
-/// The dock is a full pill (end radius = half its height). Windows can only round
-/// this blur's corners a little (8 DIPs), so it's inset 6 DIPs all round, where it
-/// nests inside the circular ends; CSS draws an even glass rim over that band.
-
-fn place_frost(left: i32, top: i32, w: i32, h: i32, scale: f64) {
-    let Some(f) = frost() else { return };
-    // An 8 DIP rounded rectangle inset 6 DIPs all round nests inside the pill's round ends.
-    let (iy, ix) = ((6.0 * scale).round() as i32, (6.0 * scale).round() as i32);
-    let (fw, fh) = ((w - 2 * ix).max(1), (h - 2 * iy).max(1));
-    *FROST_SIZE.lock().unwrap_or_else(|e| e.into_inner()) = (fw, fh);
-    unsafe {
-        let _ = SetWindowPos(f, Some(HWND_TOPMOST), left + ix, top + iy, fw, fh, SWP_NOACTIVATE | SWP_SHOWWINDOW);
-    }
-}
-
-fn hide_frost() {
-    if let Some(f) = frost() {
-        unsafe {
-            let _ = ShowWindow(f, SW_HIDE);
-        }
-    }
-}
 static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 static LAST_RECT: std::sync::Mutex<Option<(i32, i32, i32, i32)>> = std::sync::Mutex::new(None);
 static FULLSCREEN: AtomicBool = AtomicBool::new(false);
@@ -344,13 +241,15 @@ pub fn spawn_autohide() {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(3000));
-                let held = HOLD.load(Ordering::SeqCst) || crate::flyout::is_open() || crate::preview::is_open();
+                // Start opened (the Windows key, or its button here): stay up beside it.
+                let start = crate::keys::start_open();
+                let held = HOLD.load(Ordering::SeqCst) || crate::flyout::is_open() || crate::preview::is_open() || start;
                 let keep = held || peeking;
                 let cur = shown();
                 let force_hide = FORCE_HIDE.swap(false, Ordering::SeqCst) && !held;
                 let target = if force_hide {
                     0.0
-                } else if peeking && cur == 0.0 {
+                } else if (peeking || start) && cur == 0.0 {
                     1.0
                 } else if cur > 0.0 {
                     // Visible: stay while the pointer is on it or something holds it.
@@ -375,10 +274,15 @@ pub fn spawn_autohide() {
                     if target > 0.0 {
                         update_covered();
                         set_rendering(true);
+                        crate::hub::wake();
+                        let (l, t, r, b) = dock_rect();
+                        crate::glass::prepare(crate::glass::DOCK, l, t, r - l, b - t, scale);
                     }
                     slide(h, cur, target);
                     if target == 0.0 {
                         set_rendering(false);
+                    } else {
+                        crate::glass::splash(crate::glass::DOCK);
                     }
                 } else if cur == 0.0 {
                     set_rendering(false);
@@ -388,18 +292,29 @@ pub fn spawn_autohide() {
         .expect("spawn autohide");
 }
 
-/// Eased slide between hidden (0) and shown (1), ~180 ms.
+/// Eased slide between hidden (0) and shown (1), one step per screen refresh.
 fn slide(hwnd: HWND, from: f64, to: f64) {
-    const FRAMES: u32 = 12;
-    for i in 1..=FRAMES {
-        let t = i as f64 / FRAMES as f64;
+    const SECONDS: f64 = 0.19;
+    let began = std::time::Instant::now();
+    loop {
+        let t = (began.elapsed().as_secs_f64() / SECONDS).min(1.0);
         let e = if to > from { 1.0 - (1.0 - t).powi(3) } else { t * t * t };
-        *SHOWN.lock().unwrap_or_else(|e| e.into_inner()) = from + (to - from) * e;
+        *SHOWN.lock().unwrap_or_else(|e| e.into_inner()) = if t >= 1.0 { to } else { from + (to - from) * e };
         place(hwnd);
-        std::thread::sleep(std::time::Duration::from_millis(15));
+        if t >= 1.0 {
+            return;
+        }
+        unsafe {
+            if windows::Win32::Graphics::Dwm::DwmFlush().is_err() {
+                std::thread::sleep(std::time::Duration::from_millis(15));
+            }
+        }
     }
-    *SHOWN.lock().unwrap_or_else(|e| e.into_inner()) = to;
-    place(hwnd);
+}
+
+/// Where the dock sits when it's fully shown, px.
+fn dock_rect() -> (i32, i32, i32, i32) {
+    *DOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 #[derive(serde::Serialize, Clone, Copy, Debug, Default)]
@@ -565,7 +480,11 @@ fn place(hwnd: HWND) {
         *d = rect;
         c
     };
-    place_frost(left, top, w, h, scale);
+    if s > 0.0 {
+        crate::glass::place(crate::glass::DOCK, left, top, w, h, scale);
+    } else {
+        crate::glass::hide(crate::glass::DOCK);
+    }
     unsafe {
         let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), left, top, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
     }
@@ -604,7 +523,7 @@ pub fn install(hwnd: HWND) {
         TASKBAR_CREATED.store(RegisterWindowMessageW(w!("TaskbarCreated")), Ordering::SeqCst);
         let _ = SetWindowSubclass(hwnd, Some(subclass), 1, 0);
     }
-    create_frost(hwnd);
+    crate::glass::attach(crate::glass::DOCK, hwnd, PILL_DIP as f32 / 2.0);
     register(hwnd);
     position(hwnd, true);
 }
@@ -738,7 +657,7 @@ unsafe extern "system" fn subclass(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM,
                             // foreground window (maximized Chrome triggers this too).
                         } else if fs {
                             let _ = ShowWindow(hwnd, SW_HIDE);
-                            hide_frost();
+                            crate::glass::hide(crate::glass::DOCK);
                         } else {
                             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
                             position(hwnd, true);

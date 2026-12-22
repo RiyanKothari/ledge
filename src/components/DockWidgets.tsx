@@ -1,3 +1,4 @@
+import { invoke } from "@tauri-apps/api/core";
 import { useEffect, useRef, useState } from "react";
 import {
   appLabel,
@@ -7,9 +8,11 @@ import {
   fmtSpan,
   fmtTokens,
   openFlyout,
+  sendVolume,
   useAccent,
   useFrame,
   useNow,
+  useVolume,
   type AiUsage,
   type Controls,
   type NotifCenter,
@@ -181,9 +184,23 @@ export function nowPosition(m: NowPlaying, now: number) {
   return Math.max(0, Math.min(m.durationMs, p));
 }
 
+/** Little bars that dance while music plays. Eight steps a second reads as a
+ *  meter; an endless CSS animation would redraw the whole dock at 60. */
 export function EqBars({ on, color }: { on: boolean; color: string }) {
+  const el = useRef<HTMLSpanElement>(null);
+  useEffect(() => {
+    const bars = [...(el.current?.children ?? [])] as HTMLElement[];
+    const set = (h: (i: number) => number) => bars.forEach((b, i) => (b.style.transform = `scaleY(${h(i).toFixed(2)})`));
+    if (!on || document.documentElement.dataset.motion === "reduced") return set(() => 0.33);
+    let n = 0;
+    const i = setInterval(() => {
+      n++;
+      set((b) => 0.62 + 0.24 * Math.sin(n * (0.9 + b * 0.23) + b * 2.1) + 0.14 * Math.sin(n * 2.3 + b * 4));
+    }, 125);
+    return () => clearInterval(i);
+  }, [on]);
   return (
-    <span className={`eq ${on ? "on" : ""}`} style={{ color }}>
+    <span className="eq" style={{ color }} ref={el}>
       <i /><i /><i /><i />
     </span>
   );
@@ -191,7 +208,7 @@ export function EqBars({ on, color }: { on: boolean; color: string }) {
 
 export function MediaCard({ m }: { m: NowPlaying | null }) {
   const accent = useAccent(m?.art);
-  const t = useFrame(!!m?.playing);
+  const t = useFrame(!!m?.playing, 1000);
   const ref = useRef<HTMLDivElement>(null);
   if (!m) return null;
   const pct = m.durationMs ? (nowPosition(m, t) / m.durationMs) * 100 : 0;
@@ -326,13 +343,38 @@ export function BatteryRing({ s }: { s: SystemStats | null }) {
 
 // ---------- status cluster → Control Center ----------
 
+/** Shared by the three icons: once a tip is up, moving to the next icon switches at once. */
+let tipUp = false;
+
 export function StatusCluster({ c, s }: { c: Controls | null; s: SystemStats | null }) {
   const ref = useRef<HTMLButtonElement>(null);
-  const vol = s?.volume;
+  const timer = useRef(0);
+  const vol = useVolume();
+  // The wheel can turn faster than Windows answers: keep counting from what was last asked for.
+  const asked = useRef<{ level: number; at: number } | null>(null);
   const onWheel = (e: React.WheelEvent) => {
     if (!vol) return;
-    const next = Math.max(0, Math.min(1, Math.round((vol.level + (e.deltaY < 0 ? 0.02 : -0.02)) * 50) / 50));
-    call.volume(next);
+    const from = asked.current && performance.now() - asked.current.at < 600 ? asked.current.level : vol.level;
+    const level = Math.max(0, Math.min(1, Math.round((from + (e.deltaY < 0 ? 0.02 : -0.02)) * 50) / 50));
+    asked.current = { level, at: performance.now() };
+    sendVolume(level * 100);
+  };
+  const tip = (kind: "wifi" | "bt" | "volume") => (e: React.MouseEvent) => {
+    const r = e.currentTarget.getBoundingClientRect();
+    clearTimeout(timer.current);
+    timer.current = window.setTimeout(
+      () => {
+        tipUp = true;
+        invoke("tip_show", { kind, anchorX: r.left + r.width / 2 });
+      },
+      tipUp ? 0 : 140,
+    );
+  };
+  const leave = (soon: boolean) => {
+    clearTimeout(timer.current);
+    if (!tipUp) return;
+    tipUp = false;
+    invoke("preview_hide", { soon });
   };
   const wifi = c?.flight ? (
     <Plane size={15} />
@@ -344,14 +386,30 @@ export function StatusCluster({ c, s }: { c: Controls | null; s: SystemStats | n
     <Offline size={15} />
   );
   return (
-    <button ref={ref} className="card status" onClick={() => openFlyout("control", ref.current, 360, 470)} onWheel={onWheel} title="Control Center">
-      <span className={`st ${c?.wifi.connected ? "on" : ""}`}>{wifi}</span>
+    <button
+      ref={ref}
+      className="card status"
+      aria-label="Control Center"
+      onClick={() => {
+        leave(false);
+        openFlyout("control", ref.current, 372, 470);
+      }}
+      onWheel={onWheel}
+      onMouseLeave={() => leave(true)}
+    >
+      <span className={`st ${c?.wifi.connected ? "on" : ""}`} onMouseEnter={tip("wifi")}>
+        {wifi}
+      </span>
       {c?.bluetoothOn && (
-        <span className={`st ${c.btDevices.some((d) => d.connected) ? "on" : ""}`}>
+        <span className={`st ${c.btDevices.some((d) => d.connected) ? "on" : ""}`} onMouseEnter={tip("bt")}>
           <Bluetooth size={14} />
         </span>
       )}
-      {vol && <Speaker size={15} level={vol.level} muted={vol.muted} />}
+      {vol && (
+        <span className="st on" onMouseEnter={tip("volume")}>
+          <Speaker size={15} level={vol.level} muted={vol.muted} />
+        </span>
+      )}
     </button>
   );
 }

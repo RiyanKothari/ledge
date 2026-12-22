@@ -53,6 +53,7 @@ export type Config = {
   appearance: Appearance;
   trayOrder: string[];
   wakeWord: boolean;
+  winNumberKeys: boolean;
   voiceReplies: boolean;
   onboarded: boolean;
   bannerPosition: "left" | "center" | "right";
@@ -350,6 +351,14 @@ export function useAppearance(a: Appearance | undefined, tone = false, musicAcce
   }, [a?.tint, a?.opacity, a?.accent, a?.style, a?.accentFromMusic, musicAccent, tone]);
 }
 
+/** The volume as it changes (Windows tells Ledge at once, whoever moved it). */
+export const useVolume = () => useChannel<Volume>("volume");
+
+/** "Speakers (Realtek(R) Audio)" -> "Speakers". */
+export const shortOutput = (name: string) => name.replace(/\s*\(.*\)$/, "") || name;
+
+export const signalWord = (pct: number) => (pct >= 70 ? "Strong" : pct >= 45 ? "Good" : pct >= 20 ? "Weak" : "Very weak");
+
 /** Re-renders every `ms`, aligned to the wall clock. */
 export function useNow(ms = 1000): number {
   const [now, setNow] = useState(() => Date.now());
@@ -366,22 +375,14 @@ export function useNow(ms = 1000): number {
 }
 
 /** Re-renders every animation frame while `on` (for smooth progress bars). */
-export function useFrame(on: boolean): number {
+export function useFrame(on: boolean, every = 250): number {
   const [t, setT] = useState(() => Date.now());
   useEffect(() => {
     if (!on) return;
-    let raf = 0;
-    let last = 0;
-    const loop = (ts: number) => {
-      if (ts - last > 250) {
-        last = ts;
-        setT(Date.now());
-      }
-      raf = requestAnimationFrame(loop);
-    };
-    raf = requestAnimationFrame(loop);
-    return () => cancelAnimationFrame(raf);
-  }, [on]);
+    setT(Date.now());
+    const i = setInterval(() => setT(Date.now()), every);
+    return () => clearInterval(i);
+  }, [on, every]);
   return t;
 }
 
@@ -468,7 +469,7 @@ export const call = {
   peek: (on: boolean) => invoke<boolean>("taskbar_peek", { on }),
   media: (action: "toggle" | "next" | "previous" | "seek" | "shuffle" | "repeat", positionMs?: number) =>
     invoke("media_control", { action, positionMs: positionMs ?? null }),
-  volume: (level: number | null, toggleMute = false) => invoke<Volume | null>("set_volume", { level, toggleMute }),
+  volume: (level: number | null, toggleMute = false) => invoke("set_volume", { level, toggleMute }),
   launch: (path: string) => invoke<boolean>("launch", { path }),
   click: (hwnds: number[]) => invoke("window_click", { hwnds }),
   focus: (hwnd: number) => invoke("window_focus", { hwnd }),
@@ -493,7 +494,7 @@ export const call = {
   hold: (on: boolean) => invoke("dock_hold", { on }),
 };
 
-/** Coalesces rapid slider input into one in-flight call at a time. */
+/** Sends at most one call at a time, and always the latest value. */
 export function throttled<T>(fn: (v: T) => Promise<unknown>) {
   let busy = false;
   let next: { v: T } | null = null;
@@ -582,3 +583,8 @@ export function fmtINR(v: number, signed = false): string {
 export function fmtPct(r: number, digits = 2): string {
   return `${r >= 0 ? "+" : "−"}${Math.abs(r * 100).toFixed(digits)}%`;
 }
+
+// ---------- sliders ----------
+
+export const sendVolume = throttled((pct: number) => call.volume(pct / 100));
+export const sendBrightness = throttled((pct: number) => call.brightness(pct));

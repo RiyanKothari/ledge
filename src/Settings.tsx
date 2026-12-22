@@ -280,6 +280,12 @@ export default function Settings() {
             <h2>Dock</h2>
             <div className="card-group">
               <Toggle on={draft.dockAutohide} onChange={(v) => set("dockAutohide", v)} label="Auto-hide" hint="Slides away; touch the bottom edge or press Alt + ` to bring it back." />
+              <Toggle
+                on={draft.winNumberKeys}
+                onChange={(v) => set("winNumberKeys", v)}
+                label="Win + 1–9 opens dock apps"
+                hint="Counts from the left, like the Windows taskbar. Add Shift for a new window. Ledge only looks for these keys; nothing you type is kept."
+              />
               <Toggle on={draft.clock24} onChange={(v) => set("clock24", v)} label="24-hour clock" />
             </div>
             <h3>Order and visibility</h3>

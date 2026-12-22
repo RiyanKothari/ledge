@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
-import { BatteryRing } from "../components/DockWidgets";
 import {
+  BatteryGlyph,
   Bluetooth,
   Check,
   ChevronLeft,
@@ -12,57 +12,77 @@ import {
   Leaf,
   Lock,
   Moon,
+  Next,
+  Pause,
   Person,
   Phone,
   Plane,
+  Play,
+  Prev,
   Speaker,
   SunIcon,
   Wifi,
   WifiLevel,
 } from "../components/glyphs";
-import { call, throttled, useChannel, useConfig, type BtDevice, type Controls, type Network, type PhoneState, type SystemStats } from "../ipc";
-import { Slider, Spinner } from "./common";
+import { Tube } from "../components/Tube";
+import {
+  appLabel,
+  call,
+  sendBrightness,
+  sendVolume,
+  shortOutput,
+  signalWord,
+  useChannel,
+  useConfig,
+  useVolume,
+  type BtDevice,
+  type Controls,
+  type Network,
+  type NowPlaying,
+  type PhoneState,
+  type SystemStats,
+} from "../ipc";
+import { Spinner } from "./common";
 import { SystemPanel } from "./Panels";
 
 type View = "main" | "wifi" | "bt" | "outputs" | "system";
 
-/** Wide toggle: icon + name/state, and a chevron that opens its list. */
-function Pill({
+/** A connection: the round button switches it, the rest opens its list. */
+function Link({
   icon,
-  label,
+  title,
   sub,
   on,
   busy,
   disabled,
+  name,
   onToggle,
   onMore,
 }: {
   icon: React.ReactNode;
-  label: string;
-  sub?: string;
+  title: string;
+  sub: string;
   on: boolean;
-  busy?: boolean;
-  disabled?: boolean;
+  busy: boolean;
+  disabled: boolean;
+  name: string;
   onToggle: () => void;
-  onMore?: () => void;
+  onMore: () => void;
 }) {
   return (
-    <div className={`qp ${on ? "on" : ""} ${disabled ? "disabled" : ""} ${busy ? "busy" : ""}`}>
-      <button className="qp-main" onClick={onToggle} disabled={disabled} aria-pressed={on} title={`${label}: ${on ? "on" : "off"}`}>
-        <span className="qp-icon">{icon}</span>
-        <span className="qp-text">
-          <b>{label}</b>
-          <small>{sub ?? (on ? "On" : "Off")}</small>
-        </span>
+    <div className={`cx-link ${on ? "on" : ""} ${disabled ? "disabled" : ""}`}>
+      <div className="cx-link-top">
+        <button className={`cx-orb ${busy ? "busy" : ""}`} onClick={onToggle} disabled={disabled} aria-pressed={on} aria-label={`${name}: ${on ? "on" : "off"}`}>
+          {icon}
+        </button>
+        <button className="cx-more" onClick={onMore} aria-label={`${name} list`}>
+          <ChevronRight size={15} />
+        </button>
+      </div>
+      <button className="cx-link-text" onClick={onMore} title={title}>
+        <b>{title}</b>
+        <small>{sub}</small>
       </button>
-      {onMore && (
-        <>
-          <span className="qp-div" />
-          <button className="qp-more" onClick={onMore} aria-label={`${label} options`}>
-            <ChevronRight size={15} />
-          </button>
-        </>
-      )}
     </div>
   );
 }
@@ -107,123 +127,144 @@ function useOptimistic() {
   return { pending, error, setError, run };
 }
 
-const setBrightness = throttled((v: number) => call.brightness(v));
-const setVolume = throttled((v: number) => call.volume(v / 100));
+/** What's playing, with the buttons you reach for most. */
+function Playing() {
+  const m = useChannel<NowPlaying>("media");
+  if (!m) return null;
+  return (
+    <div className="cx-card cx-play">
+      {m.art ? <img src={m.art} alt="" /> : <span className="cx-art" />}
+      <span className="cx-play-text">
+        <b>{m.title}</b>
+        <small>{m.artist || appLabel(m.sourceApp)}</small>
+      </span>
+      <button className="cx-key" onClick={() => call.media("previous")} aria-label="Previous">
+        <Prev size={15} />
+      </button>
+      <button className="cx-key main" onClick={() => call.media("toggle")} aria-label={m.playing ? "Pause" : "Play"}>
+        {m.playing ? <Pause size={16} /> : <Play size={16} />}
+      </button>
+      <button className="cx-key" onClick={() => call.media("next")} aria-label="Next">
+        <Next size={15} />
+      </button>
+    </div>
+  );
+}
+
+/** The volume, drawn as liquid in a tube. */
+export function VolumeTube({ label }: { label: React.ReactNode }) {
+  const vol = useVolume();
+  return (
+    <Tube
+      name="Volume"
+      value={(vol?.level ?? 0) * 100}
+      quiet={vol?.muted}
+      disabled={!vol}
+      icon={
+        <button className="cx-mute" onClick={() => call.volume(null, true)} aria-label={vol?.muted ? "Unmute" : "Mute"} title={vol?.muted ? "Unmute" : "Mute"}>
+          <Speaker size={18} level={vol?.level ?? 0} muted={!!vol?.muted} />
+        </button>
+      }
+      label={label}
+      onChange={sendVolume}
+    />
+  );
+}
 
 function MainView({ c, s, go }: { c: Controls; s: SystemStats | null; go: (v: View) => void }) {
   const { pending, error, run } = useOptimistic();
   const [cfg, saveCfg] = useConfig();
-  const [bright, setBright] = useState<number | null>(null);
-  const [vol, setVol] = useState<number | null>(null);
+  const bright = useChannel<number>("brightness") ?? c.brightness;
   const val = (k: string, real: boolean) => (k in pending ? pending[k] : real);
   const wifiOn = val("wifi", !!c.wifiOn);
   const btOn = val("bt", !!c.bluetoothOn);
-  const connectedBt = c.btDevices.filter((d) => d.connected);
+  const devices = [...new Set(c.btDevices.filter((d) => d.connected).map((d) => d.name))];
   const out = c.outputs.find((o) => o.default);
-  const volume = vol ?? Math.round((s?.volume?.level ?? 0) * 100);
-  const brightness = bright ?? c.brightness ?? 0;
-
-  // Drop the local slider value once Windows has caught up.
-  useEffect(() => {
-    const t = setTimeout(() => setBright(null), 1800);
-    return () => clearTimeout(t);
-  }, [bright]);
-  useEffect(() => {
-    const t = setTimeout(() => setVol(null), 1800);
-    return () => clearTimeout(t);
-  }, [vol]);
+  const joined = wifiOn && c.wifi.connected;
 
   return (
-    <div className="cc">
-      <div className="qtoggles">
-        <div className="qt-row">
-          <Pill
-            icon={<Wifi size={18} />}
-            label="Wi-Fi"
-            sub={!wifiOn ? "Off" : c.wifi.connected ? c.wifi.ssid : "Not connected"}
-            on={wifiOn}
-            disabled={c.wifiOn == null}
-            onToggle={() => run("wifi", !wifiOn, () => call.radio("wifi", !wifiOn))}
-            onMore={() => go("wifi")}
-          />
-          <Pill
-            icon={<Bluetooth size={18} />}
-            label="Bluetooth"
-            sub={!btOn ? "Off" : connectedBt.length ? connectedBt.map((d) => d.name).join(", ") : "On"}
-            on={btOn}
-            disabled={c.bluetoothOn == null}
-            onToggle={() => run("bt", !btOn, () => call.radio("bluetooth", !btOn))}
-            onMore={() => go("bt")}
-          />
-        </div>
-        <div className="qt-row rounds">
-          <Round icon={<Plane size={18} />} label="Flight" on={val("flight", c.flight)} onToggle={() => run("flight", !c.flight, () => call.flight(!c.flight))} />
-          <Round
-            icon={<Leaf size={18} />}
-            label={c.onBattery || c.energySaver ? "Saver" : "Saver (battery)"}
-            on={val("saver", c.energySaver)}
-            onToggle={() => run("saver", !c.energySaver, () => call.energySaver(!c.energySaver))}
-          />
-          <Round
-            icon={<SunIcon size={18} />}
-            label="Night light"
-            on={val("night", !!c.nightLight)}
-            disabled={c.nightLight == null}
-            onToggle={() => run("night", !c.nightLight, () => call.nightLight(!c.nightLight))}
-          />
-          <Round icon={<Moon size={18} />} label="Focus" on={!!cfg?.dnd} onToggle={() => cfg && saveCfg({ ...cfg, dnd: !cfg.dnd })} />
-          <Round icon={<Person size={18} />} label="Access" on={false} onToggle={() => call.launch("ms-settings:easeofaccess")} />
-        </div>
+    <div className="cx">
+      <div className="cx-links">
+        <Link
+          name="Wi-Fi"
+          icon={joined ? <WifiLevel signal={c.wifi.signal} size={19} /> : <Wifi size={19} />}
+          title={joined && c.wifi.ssid ? c.wifi.ssid : "Wi-Fi"}
+          sub={!wifiOn ? "Off" : joined ? `${signalWord(c.wifi.signal)} signal` : "Not connected"}
+          on={wifiOn}
+          busy={"wifi" in pending && pending.wifi !== !!c.wifiOn}
+          disabled={c.wifiOn == null}
+          onToggle={() => run("wifi", !wifiOn, () => call.radio("wifi", !wifiOn))}
+          onMore={() => go("wifi")}
+        />
+        <Link
+          name="Bluetooth"
+          icon={<Bluetooth size={19} />}
+          title={btOn && devices.length ? devices[0] : "Bluetooth"}
+          sub={!btOn ? "Off" : devices.length > 1 ? `and ${devices.length - 1} more` : devices.length ? "Connected" : "No devices"}
+          on={btOn}
+          busy={"bt" in pending && pending.bt !== !!c.bluetoothOn}
+          disabled={c.bluetoothOn == null}
+          onToggle={() => run("bt", !btOn, () => call.radio("bluetooth", !btOn))}
+          onMore={() => go("bt")}
+        />
       </div>
 
       {error && <div className="cc-error">{error}</div>}
 
-      <div className="cc-sliders">
-        <Slider
-          icon={<SunIcon size={16} />}
-          label="Brightness"
-          value={brightness}
-          disabled={c.brightness == null}
-          right={c.brightness == null ? "External display" : undefined}
-          onChange={(v) => {
-            setBright(v);
-            setBrightness(v);
-          }}
+      <Tube
+        name="Brightness"
+        value={bright ?? 0}
+        disabled={bright == null}
+        icon={<SunIcon size={18} />}
+        label="Brightness"
+        end={bright == null ? "External display" : undefined}
+        onChange={sendBrightness}
+      />
+      <VolumeTube
+        label={
+          <button className="cx-out" onClick={() => go("outputs")} title="Choose where sound plays">
+            {out ? shortOutput(out.name) : "Volume"} <ChevronRight size={11} />
+          </button>
+        }
+      />
+
+      <Playing />
+
+      <div className="cx-card cx-quick">
+        <Round icon={<Plane size={18} />} label="Flight" on={val("flight", c.flight)} onToggle={() => run("flight", !c.flight, () => call.flight(!c.flight))} />
+        <Round
+          icon={<Leaf size={18} />}
+          label="Saver"
+          on={val("saver", c.energySaver)}
+          onToggle={() => run("saver", !c.energySaver, () => call.energySaver(!c.energySaver))}
         />
-        <Slider
-          icon={<Speaker size={16} level={volume / 100} muted={!!s?.volume?.muted} />}
-          label={
-            <button className="link" onClick={() => go("outputs")}>
-              {out?.name.replace(/\s*\(.*\)$/, "") ?? "Speakers"} <ChevronRight size={11} />
-            </button>
-          }
-          value={volume}
-          onChange={(v) => {
-            setVol(v);
-            setVolume(v);
-          }}
+        <Round
+          icon={<SunIcon size={18} />}
+          label="Night light"
+          on={val("night", !!c.nightLight)}
+          disabled={c.nightLight == null}
+          onToggle={() => run("night", !c.nightLight, () => call.nightLight(!c.nightLight))}
         />
+        <Round icon={<Moon size={18} />} label="Focus" on={!!cfg?.dnd} onToggle={() => cfg && saveCfg({ ...cfg, dnd: !cfg.dnd })} />
+        <Round icon={<Person size={18} />} label="Access" on={false} onToggle={() => call.launch("ms-settings:easeofaccess")} />
       </div>
 
-      <div className="cc-foot">
-        <div className="cc-batt">
-          <BatteryRing s={s} />
-          {s?.battery && (
-            <span>
-              {s.battery.percent}%{s.battery.charging ? " · charging" : ""}
-            </span>
-          )}
-        </div>
-        <div className="cc-foot-right">
-          {s && (
-            <button className="chip" onClick={() => go("system")} title="CPU, memory and top apps">
-              CPU {s.cpu}% · RAM {s.ram}%
-            </button>
-          )}
-          <button className="icon-round" onClick={() => call.openSettings()} title="Ledge settings">
-            <Gear size={16} />
+      <div className="cx-foot">
+        {s?.battery && (
+          <span className="cx-batt">
+            <BatteryGlyph percent={s.battery.percent} charging={s.battery.charging} />
+            {s.battery.percent}%{s.battery.charging ? " · charging" : ""}
+          </span>
+        )}
+        <span className="cx-gap" />
+        {s && (
+          <button className="chip" onClick={() => go("system")} title="CPU, memory and top apps">
+            CPU {s.cpu}% · RAM {s.ram}%
           </button>
-        </div>
+        )}
+        <button className="icon-round" onClick={() => call.openSettings()} title="Ledge settings" aria-label="Ledge settings">
+          <Gear size={16} />
+        </button>
       </div>
     </div>
   );
@@ -415,9 +456,7 @@ function BtView({ c, back }: { c: Controls; back: () => void }) {
   );
 }
 
-function OutputsView({ c, s, back }: { c: Controls; s: SystemStats | null; back: () => void }) {
-  const [vol, setVol] = useState<number | null>(null);
-  const volume = vol ?? Math.round((s?.volume?.level ?? 0) * 100);
+function OutputsView({ c, back }: { c: Controls; back: () => void }) {
   return (
     <div className="sub">
       <Header title="Sound output" back={back} />
@@ -432,15 +471,7 @@ function OutputsView({ c, s, back }: { c: Controls; s: SystemStats | null; back:
           </li>
         ))}
       </ul>
-      <Slider
-        label="Volume"
-        value={volume}
-        onChange={(v) => {
-          setVol(v);
-          setVolume(v);
-        }}
-        onCommit={() => setTimeout(() => setVol(null), 1500)}
-      />
+      <VolumeTube label="Volume" />
     </div>
   );
 }
@@ -454,7 +485,7 @@ export function ControlCenter({ arg }: { arg?: string | null }) {
   const back = () => setView("main");
   if (view === "wifi") return <WifiView c={c} back={back} />;
   if (view === "bt") return <BtView c={c} back={back} />;
-  if (view === "outputs") return <OutputsView c={c} s={s} back={back} />;
+  if (view === "outputs") return <OutputsView c={c} back={back} />;
   if (view === "system")
     return (
       <div className="sub">

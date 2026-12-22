@@ -4,7 +4,7 @@
 //!   Claude, portfolio, WhatsApp, system, app launcher). Hides when it loses focus.
 //! * "toast": the notification banner, top-right like macOS. Never takes focus.
 
-use crate::appbar;
+use crate::{appbar, glass};
 use serde::Serialize;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -44,11 +44,15 @@ fn hwnd(w: &WebviewWindow) -> Option<HWND> {
     w.hwnd().ok().map(|h| HWND(h.0))
 }
 
-fn glass(w: &WebviewWindow, no_activate: bool) {
+/// Fluid glass (glass.rs) behind a window: the page itself stays clear.
+fn fluid(w: &WebviewWindow, kind: usize, no_activate: bool) {
     let Some(h) = hwnd(w) else { return };
+    tool_window(h, no_activate);
+    glass::attach(kind, h, glass::PANEL_R);
+}
+
+fn tool_window(h: HWND, no_activate: bool) {
     unsafe {
-        let pref = DWMWCP_ROUND;
-        let _ = DwmSetWindowAttribute(h, DWMWA_WINDOW_CORNER_PREFERENCE, &pref as *const _ as *const _, size_of_val(&pref) as u32);
         let ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
         let mut add = WS_EX_TOOLWINDOW.0 as isize;
         if no_activate {
@@ -56,6 +60,15 @@ fn glass(w: &WebviewWindow, no_activate: bool) {
         }
         SetWindowLongPtrW(h, GWL_EXSTYLE, ex | add);
     }
+}
+
+fn frosted(w: &WebviewWindow, no_activate: bool) {
+    let Some(h) = hwnd(w) else { return };
+    unsafe {
+        let pref = DWMWCP_ROUND;
+        let _ = DwmSetWindowAttribute(h, DWMWA_WINDOW_CORNER_PREFERENCE, &pref as *const _ as *const _, size_of_val(&pref) as u32);
+    }
+    tool_window(h, no_activate);
     see_through(h);
 }
 
@@ -119,18 +132,15 @@ fn builder<'a>(app: &'a AppHandle, label: &'a str, title: &'a str) -> WebviewWin
 
 /// Creates both windows hidden, so opening one later is instant.
 pub fn create(app: &AppHandle) -> tauri::Result<()> {
-    let f = builder(app, "flyout", "Ledge panel").inner_size(360.0, 420.0).build()?;
-    glass(&f, false);
+    let f = builder(app, "flyout", "Ledge panel").inner_size(360.0, 420.0).shadow(false).build()?;
+    fluid(&f, glass::PANEL, false);
     let t = builder(app, "toast", "Ledge notification").inner_size(TOAST_W as f64, TOAST_H as f64).build()?;
-    glass(&t, true);
-    let p = builder(app, "preview", "Ledge previews").inner_size(400.0, 200.0).build()?;
-    glass(&p, true);
+    frosted(&t, true);
+    let p = builder(app, "preview", "Ledge previews").inner_size(400.0, 200.0).shadow(false).build()?;
+    fluid(&p, glass::PREVIEW, true);
     // The voice card: the same frosted glass as the Wi-Fi and calendar panels.
     let v = builder(app, "voice", "Ledge voice").inner_size(crate::voice::CARD_W, crate::voice::CARD_H).build()?;
-    glass(&v, true);
-    if let Some(h) = hwnd(&v) {
-        see_through(h);
-    }
+    frosted(&v, true);
     // The flyout stops painting while hidden; the banner and preview pages are
     // static, and toggling their web view's visibility left them blank when
     // they were shown with Win32.
@@ -161,7 +171,11 @@ pub fn open(app: &AppHandle, kind: String, arg: Option<String>, anchor_x: f64, w
     let x = (cx - pw / 2).clamp(g.mon_left + margin, g.mon_right - margin - pw);
     let y = g.dock_top - (GAP as f64 * s) as i32 - ph;
     *OPEN_KIND.lock().unwrap_or_else(|e| e.into_inner()) = Some(kind.clone());
+    crate::hub::wake(); // fresh numbers for the panel
     w.emit("flyout", Open { kind, arg })?;
+    if !visible {
+        glass::prepare(glass::PANEL, x, y, pw, ph, s);
+    }
     // Win32 directly: Tauri's size/position calls drift on borderless glass windows.
     if let Some(h) = hwnd(&w) {
         unsafe {
@@ -169,8 +183,10 @@ pub fn open(app: &AppHandle, kind: String, arg: Option<String>, anchor_x: f64, w
         }
     }
     render(&w, true);
+    glass::place(glass::PANEL, x, y, pw, ph, s);
     w.show()?;
     w.set_focus()?;
+    glass::splash(glass::PANEL);
     Ok(())
 }
 
@@ -186,6 +202,9 @@ pub fn resize(app: &AppHandle, height: f64) -> tauri::Result<()> {
         }
         let ph = (height * s).round() as i32;
         let _ = SetWindowPos(h, Some(HWND_TOPMOST), r.left, r.bottom - ph, r.right - r.left, ph, SWP_NOACTIVATE);
+        if is_open() {
+            glass::place(glass::PANEL, r.left, r.bottom - ph, r.right - r.left, ph, s);
+        }
     }
     Ok(())
 }
@@ -195,6 +214,7 @@ pub fn close(app: &AppHandle) -> tauri::Result<()> {
         if w.is_visible().unwrap_or(false) {
             mark_closed();
             w.hide()?;
+            glass::hide(glass::PANEL);
             render(&w, false);
             let _ = w.emit("flyout-closed", ());
         }

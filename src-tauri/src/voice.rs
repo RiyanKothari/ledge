@@ -611,16 +611,22 @@ fn run(app: &AppHandle, action: &Action) -> Reply {
             )
         }
         Action::Volume(level, mute) => {
-            let v = system::set_volume(*level, *mute);
+            let was_muted = system::volume().is_some_and(|v| v.muted);
+            if let Some(l) = level {
+                crate::levels::set_volume(*l);
+            }
+            if *mute {
+                crate::levels::toggle_mute();
+            }
             match level {
                 Some(l) => reply(format!("Volume {}", (l * 100.0).round()), "check"),
-                None => reply(if v.is_some_and(|v| v.muted) { "Muted" } else { "Sound on" }, "check"),
+                None => reply(if *mute && !was_muted { "Muted" } else { "Sound on" }, "check"),
             }
         }
         Action::VolumeStep(d) => {
             let now = system::volume().map(|v| v.level).unwrap_or(0.5);
             let next = (now + d).clamp(0.0, 1.0);
-            let _ = system::set_volume(Some(next), false);
+            crate::levels::set_volume(next);
             reply(format!("Volume {}", (next * 100.0).round()), "check")
         }
         Action::Dnd(on) => {
@@ -646,7 +652,7 @@ fn run(app: &AppHandle, action: &Action) -> Reply {
                 "calendar" => (1000.0, 660.0, "Your calendar"),
                 "claude" => (340.0, 420.0, "Claude usage"),
                 "center" => (384.0, 640.0, "Notifications"),
-                "control" => (360.0, 520.0, "Control Center"),
+                "control" => (372.0, 520.0, "Control Center"),
                 _ => (520.0, 560.0, "Search"),
             };
             let g = appbar::geometry();
@@ -806,14 +812,40 @@ fn voice_matched() -> (bool, bool) {
     }
 }
 
+/// Background sound (music, a TV, people talking) can score like your voice for
+/// minutes on end. Each time the voice match wakes Ledge and no command
+/// follows, it needs Windows to hear the words too for a while, longer each
+/// time. "Hey Ledge" that Windows hears always wakes, and any command you give
+/// clears the doubt.
+#[derive(Default)]
+struct Doubt {
+    misses: u32,
+    until: Option<Instant>,
+}
+
+static DOUBT: Mutex<Doubt> = Mutex::new(Doubt { misses: 0, until: None });
+/// The voice match alone opened the card that's up now.
+static BY_VOICE: AtomicBool = AtomicBool::new(false);
+
+/// 20 s after the first wake that led nowhere, doubling up to 10 minutes.
+fn doubt_for(misses: u32) -> Duration {
+    Duration::from_secs((20u64 << misses.saturating_sub(1).min(5)).min(600))
+}
+
+fn doubting() -> bool {
+    DOUBT.lock().unwrap_or_else(|e| e.into_inner()).until.is_some_and(|t| Instant::now() < t)
+}
+
 fn on_voice_match(app: &AppHandle, strong: bool, score: f64) {
     if SPEAKING.load(Ordering::SeqCst) {
         return;
     }
-    log(&format!("voice match {score:.2} ({})", if strong { "your voice: waking" } else { "close: vouching for Windows" }));
+    let wake = strong && !armed() && !doubting();
+    log(&format!("voice match {score:.2} ({})", if wake { "your voice: waking" } else { "vouching for Windows" }));
     *VOICE_AT.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), strong));
-    if strong && !armed() {
+    if wake {
         arm(app, true);
+        BY_VOICE.store(true, Ordering::SeqCst);
     }
 }
 
@@ -863,12 +895,27 @@ fn arm(app: &AppHandle, chime: bool) {
 /// Count plain commands for a few seconds; if none comes, say so and hide.
 fn arm_quiet(app: &AppHandle) {
     let at = Instant::now();
+    BY_VOICE.store(false, Ordering::SeqCst);
     *ARMED.lock().unwrap_or_else(|e| e.into_inner()) = Some(at);
     let app = app.clone();
     std::thread::spawn(move || {
         std::thread::sleep(ARM_FOR);
         if *ARMED.lock().unwrap_or_else(|e| e.into_inner()) == Some(at) {
             disarm();
+            if BY_VOICE.swap(false, Ordering::SeqCst) {
+                // Most likely not you at all: leave quietly, and be warier for a while.
+                let mut d = DOUBT.lock().unwrap_or_else(|e| e.into_inner());
+                d.misses += 1;
+                let wait = doubt_for(d.misses);
+                d.until = Some(Instant::now() + wait);
+                drop(d);
+                log(&format!("  nothing followed: voice alone won't wake for {} s", wait.as_secs()));
+                show(&app, false);
+                if !config::get().wake_word {
+                    stop();
+                }
+                return;
+            }
             publish(&app, "unknown", "", &Reply { said: "I didn't catch that".into(), detail: "Try “what's the weather?” or “open WhatsApp”".into(), icon: "help", speak: None });
             hide_later(&app, Duration::from_millis(1800));
         }
@@ -888,6 +935,7 @@ fn execute(app: &AppHandle, cmd: &str) {
         hide_later(app, Duration::from_millis(1800));
         return;
     };
+    *DOUBT.lock().unwrap_or_else(|e| e.into_inner()) = Doubt::default();
     if action == Action::Cancel {
         show(app, false);
         return;
@@ -1260,6 +1308,8 @@ fn show(app: &AppHandle, on: bool) {
         if !on {
             SHOWN.store(false, Ordering::SeqCst);
             let _ = ShowWindow(h, SW_HIDE);
+            // Empty the page too: a hidden window's orb would go on turning, unseen, at 60 fps.
+            let _ = w.emit("voice", ());
             return;
         }
         if SHOWN.swap(true, Ordering::SeqCst) {
@@ -1283,6 +1333,12 @@ pub const CARD_H: f64 = 84.0;
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn wakes_that_lead_nowhere_grow_rarer() {
+        let s: Vec<u64> = [1, 2, 3, 4, 5, 6, 60].iter().map(|n| doubt_for(*n).as_secs()).collect();
+        assert_eq!(s, [20, 40, 80, 160, 320, 600, 600]);
+    }
 
     #[test]
     fn wake_phrase_splits_off_the_command() {

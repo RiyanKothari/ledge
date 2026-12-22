@@ -62,10 +62,13 @@ export default function Flyout() {
     calendar: <CalendarPanel />,
   }[open.kind];
   return (
-    <div className={`flyout k-${open.kind}`} key={open.n}>
-      <div className="flyout-inner" ref={ref}>
-        {panel}
+    <>
+      <div className="pane" />
+      <div className={`flyout k-${open.kind}`} key={open.n}>
+        <div className="flyout-inner" ref={ref}>
+          {panel}
+        </div>
       </div>
-    </div>
+    </>
   );
 }

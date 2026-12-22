@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { currentLine, useLyrics } from "../lyrics";
 import { Bar, batteryOf, claudeView, connectedPhone, nowPosition, Ring } from "../components/DockWidgets";
-import { ChatTile, ClaudeTile, CodexTile, Cpu, Down, FundTile, Next, Pause, Play, Prev, Search, Speaker, Up } from "../components/glyphs";
+import { ChatTile, ClaudeTile, CodexTile, Cpu, Down, FundTile, Next, Pause, Play, Prev, Search, Up } from "../components/glyphs";
 import {
   appLabel,
   call,
@@ -12,7 +12,6 @@ import {
   fmtRate,
   fmtSpan,
   fmtTokens,
-  throttled,
   useAccent,
   useChannel,
   useConfig,
@@ -30,11 +29,10 @@ import {
   type SystemStats,
 } from "../ipc";
 import { NotifCard } from "./CenterPanel";
-import { Section, Slider, Spinner } from "./common";
+import { Section, Spinner } from "./common";
+import { VolumeTube } from "./ControlCenter";
 
 // ---------- media ----------
-
-const setVolume = throttled((v: number) => call.volume(v / 100));
 
 /** Seek bar with a soft wave riding on the played part. Drag or click to seek. */
 function WaveSeek({ pct, playing, disabled, onSeek }: { pct: number; playing: boolean; disabled: boolean; onSeek: (p: number, done: boolean) => void }) {
@@ -148,16 +146,13 @@ function SongSeamLyrics({ m, pos }: { m: NowPlaying; pos: number }) {
 export function MediaPanel() {
   const m = useChannel<NowPlaying>("media");
   const c = useChannel<Controls>("controls");
-  const s = useChannel<SystemStats>("system");
   const accent = useAccent(m?.art);
   const t = useFrame(!!m?.playing);
   const [seek, setSeek] = useState<number | null>(null);
-  const [vol, setVol] = useState<number | null>(null);
   const [outputs, setOutputs] = useState(false);
   if (!m) return <p className="empty">Nothing is playing.</p>;
   const pos = seek ?? nowPosition(m, t);
   const pct = m.durationMs ? (pos / m.durationMs) * 100 : 0;
-  const volume = vol ?? Math.round((s?.volume?.level ?? 0) * 100);
   const out = c?.outputs.find((o) => o.default)?.name.replace(/\s*\(.*\)$/, "") ?? "This PC";
   return (
     <div className="mp2" style={{ "--accent": accent } as React.CSSProperties}>
@@ -226,16 +221,7 @@ export function MediaPanel() {
       <SongSeamLyrics m={m} pos={pos} />
       {outputs && (
         <div className="mp2-out">
-          <Slider
-            icon={<Speaker size={15} level={volume / 100} muted={!!s?.volume?.muted} />}
-            label={out}
-            value={volume}
-            onChange={(v) => {
-              setVol(v);
-              setVolume(v);
-            }}
-            onCommit={() => setTimeout(() => setVol(null), 1500)}
-          />
+          <VolumeTube label={out} />
           {c && c.outputs.length > 1 && (
             <div className="chips">
               {c.outputs.map((o) => (

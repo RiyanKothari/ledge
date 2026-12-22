@@ -93,15 +93,17 @@ export default function Voice() {
   const [hot, setHot] = useState(false);
   const cool = useRef<number>(0);
   useEffect(() => {
-    const off = listen<VoiceState>("voice", (e) => {
+    const off = listen<VoiceState | null>("voice", (e) => {
+      const next = e.payload;
+      if (!next) return setV(null); // the card was hidden
       setV((prev) => {
         // New words while listening: the orb swells for a moment.
-        if (e.payload.state === "listening" && prev?.state === "listening" && prev.said !== e.payload.said) {
+        if (next.state === "listening" && prev?.state === "listening" && prev.said !== next.said) {
           setHot(true);
           window.clearTimeout(cool.current);
           cool.current = window.setTimeout(() => setHot(false), 450);
         }
-        return e.payload;
+        return next;
       });
     });
     return () => {

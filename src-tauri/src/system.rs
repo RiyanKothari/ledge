@@ -6,11 +6,8 @@ use serde::Serialize;
 use std::time::{Duration, Instant};
 use tauri::AppHandle;
 use windows::Win32::Foundation::FILETIME;
-use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
-use windows::Win32::Media::Audio::{IMMDeviceEnumerator, MMDeviceEnumerator, eConsole, eRender};
 use windows::Win32::NetworkManagement::IpHelper::{FreeMibTable, GetIfTable2, MIB_IF_TABLE2};
 use windows::Win32::NetworkManagement::Ndis::IfOperStatusUp;
-use windows::Win32::System::Com::{CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx};
 use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
 use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows::Win32::System::Threading::GetSystemTimes;
@@ -163,41 +160,13 @@ fn net_totals() -> (u64, u64, String) {
 }
 
 pub fn volume() -> Option<Volume> {
-    unsafe {
-        let e: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
-        let dev = e.GetDefaultAudioEndpoint(eRender, eConsole).ok()?;
-        let v: IAudioEndpointVolume = dev.Activate(CLSCTX_ALL, None).ok()?;
-        Some(Volume { level: v.GetMasterVolumeLevelScalar().ok()?, muted: v.GetMute().ok()?.as_bool() })
-    }
-}
-
-pub fn set_volume(level: Option<f32>, toggle_mute: bool) -> Option<Volume> {
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        let e: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
-        let dev = e.GetDefaultAudioEndpoint(eRender, eConsole).ok()?;
-        let v: IAudioEndpointVolume = dev.Activate(CLSCTX_ALL, None).ok()?;
-        if let Some(l) = level {
-            v.SetMasterVolumeLevelScalar(l.clamp(0.0, 1.0), std::ptr::null()).ok()?;
-            if v.GetMute().ok()?.as_bool() && l > 0.0 {
-                v.SetMute(false, std::ptr::null()).ok()?;
-            }
-        }
-        if toggle_mute {
-            let m = v.GetMute().ok()?.as_bool();
-            v.SetMute(!m, std::ptr::null()).ok()?;
-        }
-        Some(Volume { level: v.GetMasterVolumeLevelScalar().ok()?, muted: v.GetMute().ok()?.as_bool() })
-    }
+    crate::levels::volume()
 }
 
 pub fn spawn(app: AppHandle) {
     std::thread::Builder::new()
         .name("ledge-system".into())
         .spawn(move || {
-            unsafe {
-                let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-            }
             let mut prev_cpu = cpu_times();
             let (mut prev_down, mut prev_up, _) = net_totals();
             let mut prev_at = Instant::now();
@@ -206,11 +175,11 @@ pub fn spawn(app: AppHandle) {
             let mut prev_charging: Option<bool> = None;
             loop {
                 // The process list is the costly part: refresh it every ~12 s.
-                if tick % 8 == 0 {
+                if tick % 8 == 0 && (tick == 0 || crate::appbar::on_screen()) {
                     top = top_ram(6);
                 }
                 tick += 1;
-                std::thread::sleep(Duration::from_millis(if crate::appbar::on_screen() { 1500 } else { 4000 }));
+                hub::rest(Duration::from_millis(if crate::appbar::on_screen() { 1500 } else { 6000 }));
                 let now_cpu = cpu_times();
                 let cpu = match (prev_cpu, now_cpu) {
                     (Some((i0, t0)), Some((i1, t1))) if t1 > t0 => {

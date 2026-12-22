@@ -487,22 +487,19 @@ pub fn spawn(app: AppHandle) {
                     bluetooth_on,
                     flight: !list.is_empty() && list.iter().all(|r| r.State().ok() != Some(RadioState::On)),
                     bt_devices: bt.clone(),
-                    brightness: svc.as_ref().and_then(brightness),
+                    brightness: crate::levels::panel_brightness().or_else(|| svc.as_ref().and_then(brightness)),
                     energy_saver,
                     on_battery,
                     night_light: read_night().and_then(|b| night_state(&b)),
                     outputs: outputs(),
                 };
+                if let Some(b) = state.brightness {
+                    crate::levels::publish_brightness(b);
+                }
                 hub::publish(&app, "controls", &state);
                 tick += 1;
-                // Idle (dock tucked away, no panel): check far less often.
-                let fast = crate::appbar::on_screen();
-                for _ in 0..if fast { 1 } else { 4 } {
-                    std::thread::sleep(Duration::from_millis(1500));
-                    if !fast && crate::appbar::on_screen() {
-                        break;
-                    }
-                }
+                // Tucked away: nobody is looking, and `hub::wake` refreshes the moment the dock returns.
+                hub::rest(Duration::from_millis(if crate::appbar::on_screen() { 2500 } else { 30_000 }));
             }
         })
         .expect("spawn controls");

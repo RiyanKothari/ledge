@@ -6,7 +6,7 @@
 //! while the preview is open. (DWM thumbnails would be live, but they are drawn
 //! under the web view that renders the cards, so they never showed.)
 
-use crate::appbar;
+use crate::{appbar, glass};
 use serde::Serialize;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
@@ -212,11 +212,7 @@ pub fn show(app: &AppHandle, windows: Vec<(i64, String)>, anchor_x: f64, icon: O
     let cx = g.dock_left + (anchor_x * s) as i32;
     let px = (cx - pw / 2).clamp(g.mon_left + margin, g.mon_right - margin - pw);
     let py = g.dock_top - (10.0 * s) as i32 - ph;
-    OPEN.store(true, Ordering::SeqCst);
-    unsafe {
-        let _ = SetWindowPos(dest, Some(HWND_TOPMOST), px, py, pw, ph, SWP_NOACTIVATE);
-        let _ = ShowWindow(dest, SW_SHOWNOACTIVATE);
-    }
+    put(dest, px, py, pw, ph, s);
     let _ = w.emit("preview", serde_json::json!({ "cards": cards, "icon": icon }));
     // Last known pictures first (minimized windows keep theirs), then fresh ones.
     {
@@ -250,6 +246,48 @@ pub fn show(app: &AppHandle, windows: Vec<(i64, String)>, anchor_x: f64, icon: O
     });
 }
 
+/// Puts the window on screen with its glass.
+fn put(dest: HWND, x: i32, y: i32, w: i32, h: i32, scale: f64) {
+    if !OPEN.swap(true, Ordering::SeqCst) {
+        glass::prepare(glass::PREVIEW, x, y, w, h, scale);
+    }
+    unsafe {
+        let _ = SetWindowPos(dest, Some(HWND_TOPMOST), x, y, w, h, SWP_NOACTIVATE);
+        glass::place(glass::PREVIEW, x, y, w, h, scale);
+        let _ = ShowWindow(dest, SW_SHOWNOACTIVATE);
+    }
+}
+
+// ---------- tips (Wi-Fi, Bluetooth, volume) ----------
+
+/// Which tip is wanted, and where: (sequence, DIPs from the dock's left edge).
+static TIP: std::sync::Mutex<Option<(u64, f64)>> = std::sync::Mutex::new(None);
+
+/// Asks the page to draw a tip. It isn't shown until the page has measured it.
+pub fn tip(app: &AppHandle, kind: &str, anchor_x: f64) {
+    let Some((w, _)) = win(app) else { return };
+    let seq = GEN.fetch_add(1, Ordering::SeqCst) + 1;
+    *TIP.lock().unwrap_or_else(|e| e.into_inner()) = Some((seq, anchor_x));
+    crate::hub::wake(); // the freshest answer
+    let _ = w.emit("tip", kind);
+}
+
+/// The page drew the tip (or its text changed): show it at this size, in DIPs.
+pub fn place_tip(app: &AppHandle, width: f64, height: f64) {
+    let Some((_, dest)) = win(app) else { return };
+    let Some((seq, anchor_x)) = *TIP.lock().unwrap_or_else(|e| e.into_inner()) else { return };
+    if GEN.load(Ordering::SeqCst) != seq {
+        return; // the pointer has moved on
+    }
+    let g = appbar::geometry();
+    let s = g.scale;
+    let (pw, ph) = ((width * s).ceil() as i32, (height * s).ceil() as i32);
+    let margin = (12.0 * s) as i32;
+    let cx = g.dock_left + (anchor_x * s) as i32;
+    let x = (cx - pw / 2).clamp(g.mon_left + margin, (g.mon_right - margin - pw).max(g.mon_left + margin));
+    put(dest, x, g.dock_top - (10.0 * s) as i32 - ph, pw, ph, s);
+}
+
 pub fn hide(app: &AppHandle) {
     GEN.fetch_add(1, Ordering::SeqCst);
     if !OPEN.swap(false, Ordering::SeqCst) {
@@ -260,6 +298,7 @@ pub fn hide(app: &AppHandle) {
         unsafe {
             let _ = ShowWindow(hw, SW_HIDE);
         }
+        glass::hide(glass::PREVIEW);
         let _ = w.emit("preview-hidden", ());
     }
 }

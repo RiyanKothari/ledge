@@ -25,3 +25,42 @@ pub fn publish<T: Serialize>(app: &AppHandle, channel: &str, value: &T) {
 pub fn last(channel: &str) -> Option<Value> {
     LAST.lock().unwrap_or_else(|e| e.into_inner()).get(channel).cloned()
 }
+
+// ---------- resting pollers ----------
+
+static WAKES: Mutex<u64> = Mutex::new(0);
+static WOKEN: std::sync::Condvar = std::sync::Condvar::new();
+
+/// The dock or a panel is coming on screen (or something just changed):
+/// every resting poller refreshes now instead of at its next tick.
+pub fn wake() {
+    *WAKES.lock().unwrap_or_else(|e| e.into_inner()) += 1;
+    WOKEN.notify_all();
+}
+
+/// Sleeps for `d`, or until `wake`.
+pub fn rest(d: std::time::Duration) {
+    let g = WAKES.lock().unwrap_or_else(|e| e.into_inner());
+    let was = *g;
+    let _ = WOKEN.wait_timeout_while(g, d, |n| *n == was);
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn wake_ends_a_rest_early() {
+        let t = std::thread::spawn(|| {
+            let t = Instant::now();
+            super::rest(Duration::from_secs(20));
+            t.elapsed()
+        });
+        // Keep nudging until it returns, so the test can't race the thread's start.
+        while !t.is_finished() {
+            std::thread::sleep(Duration::from_millis(10));
+            super::wake();
+        }
+        assert!(t.join().unwrap() < Duration::from_secs(5));
+    }
+}

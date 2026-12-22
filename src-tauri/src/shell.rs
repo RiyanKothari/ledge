@@ -423,6 +423,11 @@ fn chord(keys: &[VIRTUAL_KEY]) {
     }
 }
 
+/// Presses and releases one key.
+pub fn tap(vk: VIRTUAL_KEY) {
+    chord(&[vk]);
+}
+
 pub fn shell_action(action: &str) -> bool {
     match action {
         "start" => chord(&[VK_LWIN]),

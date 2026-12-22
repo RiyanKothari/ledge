@@ -52,11 +52,11 @@ static SEQ: AtomicU64 = AtomicU64::new(1);
 static IDENTITY: LazyLock<Mutex<HashMap<isize, (u32, String, String, u64)>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-fn own_pid() -> u32 {
+pub(crate) fn own_pid() -> u32 {
     unsafe { GetCurrentProcessId() }
 }
 
-fn pid_of(h: HWND) -> u32 {
+pub(crate) fn pid_of(h: HWND) -> u32 {
     let mut pid = 0u32;
     unsafe { GetWindowThreadProcessId(h, Some(&mut pid)) };
     pid
@@ -173,7 +173,7 @@ pub fn enumerate() -> Vec<WinInfo> {
         let _ = EnumWindows(Some(collect), LPARAM(&mut hwnds as *mut Vec<HWND> as isize));
     }
     let fg = unsafe { GetForegroundWindow() };
-    if !fg.is_invalid() && pid_of(fg) != own_pid() {
+    if !fg.is_invalid() && pid_of(fg) != own_pid() && !crate::keys::start_open() {
         LAST_FG.store(fg.0 as isize, Ordering::SeqCst);
     }
     let active = LAST_FG.load(Ordering::SeqCst);
@@ -259,9 +259,6 @@ pub fn click_group(raw: &[i64]) {
     bring_forward(hwnd(raw[next]));
 }
 
-/// Brings an already-open window of the app with this AUMID to the front.
-/// Win32 apps often use their exe's name as the notification AUMID ("Chrome"),
-/// so the exe name is matched too.
 /// Every open window of the app `aumid`: by app ID, else by its program's name.
 fn windows_of(aumid: &str) -> Vec<WinInfo> {
     let want = aumid.to_lowercase();
@@ -299,6 +296,9 @@ pub fn close_active() -> Option<String> {
     Some(w.title)
 }
 
+/// Brings an already-open window of the app with this AUMID to the front.
+/// Win32 apps often use their exe's name as the notification AUMID ("Chrome"),
+/// so the exe name is matched too.
 pub fn focus_app(aumid: &str) -> bool {
     match windows_of(aumid).first() {
         Some(w) => {
@@ -329,7 +329,9 @@ pub fn minimize(raw: i64) {
 
 unsafe extern "system" fn on_event(_: HWINEVENTHOOK, event: u32, h: HWND, id_object: i32, id_child: i32, _: u32, _: u32) {
     if event == EVENT_SYSTEM_FOREGROUND {
-        if !h.is_invalid() && pid_of(h) != own_pid() {
+        crate::keys::on_foreground(&class_of(h), || exe_of(pid_of(h)));
+        // Start sits on top of the app you were in; it doesn't replace it.
+        if !h.is_invalid() && pid_of(h) != own_pid() && !crate::keys::start_open() {
             LAST_FG.store(h.0 as isize, Ordering::SeqCst);
         }
         DIRTY.store(true, Ordering::SeqCst);

@@ -2,6 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { Menu } from "@tauri-apps/api/menu";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Apps } from "./components/Apps";
+import { Drop } from "./components/Drop";
 import {
   BatteryRing,
   ClaudeCard,
@@ -13,6 +14,7 @@ import {
   StatusCluster,
   SystemCard,
   WhatsAppCard,
+  claudeView,
 } from "./components/DockWidgets";
 import { StartGlyph } from "./components/glyphs";
 import { Sortable } from "./components/Sortable";
@@ -140,8 +142,7 @@ export default function Dock() {
   // The frost behind the dock takes the style's tint (live while previewing in Settings).
   const frost = frostColor(cfg?.appearance);
   useEffect(() => {
-    // Windows' plain blur-behind (state 3) draws black on Windows 11; acrylic (4) with a faint tint is the clear look.
-    if (cfg) invoke("dock_frost", { color: frost, state: 4 });
+    if (cfg) invoke("dock_frost", { color: frost });
   }, [frost, style, !!cfg]);
   const dockRef = useRef<HTMLDivElement>(null);
   const startRef = useRef<HTMLButtonElement>(null);
@@ -182,6 +183,25 @@ export default function Dock() {
     return () => ro.disconnect();
   });
 
+  // While Claude works, its bars shimmer and its dot pulses once every few seconds.
+  const live = !!claudeView(ai, plan, Date.now())?.live;
+  useEffect(() => {
+    if (!live) return;
+    let off = 0;
+    const beat = () => {
+      const shell = dockRef.current;
+      shell?.classList.add("beat");
+      off = window.setTimeout(() => shell?.classList.remove("beat"), 1650);
+    };
+    beat();
+    const t = setInterval(beat, 7000);
+    return () => {
+      clearInterval(t);
+      clearTimeout(off);
+      dockRef.current?.classList.remove("beat");
+    };
+  }, [live]);
+
   if (!cfg) return <div className="dock-shell" />;
   const w = cfg.widgets;
   const gone = new Set<string>(DROP_ORDER.slice(0, dropped));
@@ -221,12 +241,12 @@ export default function Dock() {
             <button
               ref={startRef}
               className="start"
-              title="Apps"
-              onClick={() => openFlyout("launcher", startRef.current, 560, 580)}
+              title="Start (right-click for Ledge's own app search)"
+              onClick={() => call.shell("start")}
               onContextMenu={(e) => {
                 e.preventDefault();
                 e.stopPropagation();
-                call.shell("start");
+                openFlyout("launcher", startRef.current, 560, 580);
               }}
             >
               <StartGlyph />
@@ -265,6 +285,7 @@ export default function Dock() {
     <div className={`dock-shell s-${style}`} onContextMenu={(e) => barMenu(e, cfg, saveCfg)}>
       <div className="glass" />
       <div className="dock" ref={dockRef}>
+        <Drop on={dockRef} />
         {/* Every item can be dragged to a new place; the order is saved. */}
         <Sortable ids={order} onCommit={(ids) => saveCfg({ ...cfg, dockOrder: ids })} render={render} className="dock-row" />
       </div>

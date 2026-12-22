@@ -8,7 +8,7 @@ window previews, a calendar, and voice commands ("Hey Ledge, open WhatsApp").
 
 **You need:** Windows 11, 64-bit.
 
-1. **Download** `Ledge_0.9.15_x64-setup.exe` from the [latest release](https://github.com/RiyanKothari/ledge/releases/latest)
+1. **Download** `Ledge_0.10.0_x64-setup.exe` from the [latest release](https://github.com/RiyanKothari/ledge/releases/latest)
    (under *Assets*).
 2. **Run it.** The installer isn't code-signed yet, so Windows may show *"Windows protected your PC"* — click
    **More info → Run anyway**. It installs just for you (no admin needed) in a few seconds.
@@ -36,6 +36,9 @@ window previews, a calendar, and voice commands ("Hey Ledge, open WhatsApp").
 | Do this | And you get |
 | --- | --- |
 | Touch the bottom edge, or press **Alt + `** | The dock |
+| Press the **Windows key**, or click Start on the dock | The Windows Start menu, with the dock beside it. **Right-click** Start for Ledge's own app search |
+| Press **Win + 1** to **Win + 9** | That app on the dock, counted from the left. Add **Shift** for a new window |
+| Hover **Wi-Fi**, **Bluetooth** or **volume** | The network you're on, connected devices and their battery, or the volume |
 | Click the **clock** | Notifications, calendar (⤢ for the full month), apps running in the background |
 | Click **Wi-Fi / volume** | Control Center: Wi-Fi, Bluetooth, brightness, sound, Do not disturb |
 | Hover an open app | Previews of its windows — click one to switch |
@@ -56,6 +59,21 @@ Settings (right-click the dock → Ledge settings) can show the welcome tour aga
 ### Found a bug?
 
 Open an issue on this repo (what you did, what happened, a screenshot if you can) or tell Riyan.
+
+## What's new in 0.10
+
+- **Fluid glass**: the dock, panels and previews have a clear, thick rim that bends the desktop behind it, splits light
+  a little like a real lens, swells toward your pointer, and ripples when you click. *Reduce motion* keeps the glass and
+  stills the liquid.
+- **Instant volume and brightness**: both follow your finger, the wheel and the keyboard keys without lag.
+- **New Control Center**: your network and devices at a glance, liquid sliders, what's playing, and quick switches.
+- **The Windows key brings up the dock** beside Start, Ledge's Start button opens the real Start menu, and
+  **Win + 1–9** opens the apps on your dock (Settings → Dock turns this off).
+- **Hover the status icons** for your Wi-Fi network, connected Bluetooth devices, or the volume.
+- **Lighter**: readings pause while the dock is tucked away and refresh the moment it returns, the dock's small animations no
+  longer redraw it 60 times a second, and the voice orb stops completely once its card closes.
+- **Fewer false wakes**: when background music or talk sounds like your voice and no command follows, Ledge stops waking on
+  sound alone for a while. A clear “Hey Ledge” still works.
 
 ## What's new in 0.9
 
@@ -169,7 +187,7 @@ optional widgets one at a time when the screen is too narrow.
 - **Claude** — 5-hour and weekly bars with a live reset countdown, burn rate, most-used model, 7-day chart.
 - **RennSquare** — all paper funds, Nifty comparison, urgent alerts.
 - **WhatsApp** — unread messages; opens WhatsApp.
-- **Apps** — search every installed app (Start button). Right-click Start for Windows' own menu.
+- **Apps** — search every installed app (right-click the Start button; a click opens Windows' own Start menu).
 
 **Banners** — new notifications slide in top-right as glass banners, one at a time, like macOS. Turn on Windows' Do not
 disturb so its own banners don't show too; notifications still arrive and Ledge still sees them.
@@ -188,6 +206,13 @@ Ledge" and your voice samples are handled on your PC. Ledge contacts only these 
 | [api.anthropic.com](https://www.anthropic.com/legal/privacy) | You've turned on **Live Claude plan limits** (off by default) | The sign-in Claude Code already saved. Ledge never stores, refreshes or sends it anywhere else |
 
 As with any web request, each service also sees your IP address.
+
+Number keys: Windows only lets a program take over Win + 1–9 with a keyboard hook. Ledge's looks for one thing, a number
+key pressed while the Windows key is held, and passes every other key straight on. Nothing you type is stored, logged or
+sent. Turning *Win + 1–9 opens dock apps* off in Settings removes the hook.
+
+Glass: to bend the desktop into its rim, Ledge reads the pixels of a thin strip of screen around its own windows while they
+are showing. They stay in memory for that one drawing and are never saved or sent.
 
 Tray icons: Ledge keeps a hidden window that receives apps' tray icons and passes every message on to Explorer
 unchanged, so Explorer's own tray stays complete.

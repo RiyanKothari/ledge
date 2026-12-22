@@ -10,7 +10,10 @@ mod claude_web;
 mod config;
 mod controls;
 mod flyout;
+mod glass;
 mod hub;
+mod keys;
+mod levels;
 mod media;
 mod notify;
 mod phone;
@@ -62,6 +65,9 @@ fn save_config(app: AppHandle, mut cfg: Config) -> Res<Config> {
     config::save(&cfg)?;
     if old.wake_word != cfg.wake_word {
         voice::set_wake(&app, cfg.wake_word);
+    }
+    if old.win_number_keys != cfg.win_number_keys {
+        keys::set_enabled(cfg.win_number_keys);
     }
     if old.dock_autohide != cfg.dock_autohide {
         appbar::set_autohide(cfg.dock_autohide);
@@ -138,12 +144,39 @@ async fn icon(primary: String, fallback: Option<String>, size: Option<i32>) -> R
 
 #[tauri::command]
 fn shell_action(action: String) -> bool {
+    if action == "start" {
+        keys::toggle_start();
+        return true;
+    }
     shell::shell_action(&action)
 }
 
+/// The dock's apps in the order shown, for Win + 1…9.
 #[tauri::command]
-async fn set_volume(level: Option<f32>, toggle_mute: Option<bool>) -> Res<Option<system::Volume>> {
-    blocking(move || system::set_volume(level, toggle_mute.unwrap_or(false))).await
+fn dock_apps(apps: Vec<keys::DockApp>) {
+    keys::set_apps(apps);
+}
+
+/// Wi-Fi, Bluetooth or volume details above the dock: the preview page draws
+/// the tip, measures it and asks for it to be shown (`tip_place`).
+#[tauri::command]
+fn tip_show(app: AppHandle, kind: String, anchor_x: f64) {
+    preview::tip(&app, &kind, anchor_x);
+}
+
+#[tauri::command]
+fn tip_place(app: AppHandle, width: f64, height: f64) {
+    preview::place_tip(&app, width, height);
+}
+
+#[tauri::command]
+fn set_volume(level: Option<f32>, toggle_mute: Option<bool>) {
+    if let Some(l) = level {
+        levels::set_volume(l);
+    }
+    if toggle_mute.unwrap_or(false) {
+        levels::toggle_mute();
+    }
 }
 
 #[tauri::command]
@@ -155,12 +188,16 @@ async fn media_control(action: String, position_ms: Option<i64>) -> Res<bool> {
 
 #[tauri::command]
 async fn set_radio(kind: String, on: bool) -> Res<()> {
-    blocking(move || controls::set_radio(&kind, on)).await?
+    let r = blocking(move || controls::set_radio(&kind, on)).await?;
+    hub::wake();
+    r
 }
 
 #[tauri::command]
 async fn set_flight(on: bool) -> Res<()> {
-    blocking(move || controls::set_flight(on)).await?
+    let r = blocking(move || controls::set_flight(on)).await?;
+    hub::wake();
+    r
 }
 
 #[tauri::command]
@@ -185,27 +222,35 @@ async fn wifi_forget(ssid: String) -> Res<bool> {
 
 #[tauri::command]
 async fn bt_audio(name: String, connect: bool) -> Res<()> {
-    blocking(move || controls::bt_audio(&name, connect)).await?
+    let r = blocking(move || controls::bt_audio(&name, connect)).await?;
+    hub::wake();
+    r
 }
 
 #[tauri::command]
-async fn set_brightness(pct: u8) -> Res<()> {
-    blocking(move || controls::set_brightness(pct)).await?
+fn set_brightness(pct: u8) {
+    levels::set_brightness(pct);
 }
 
 #[tauri::command]
 async fn set_output(id: String) -> Res<()> {
-    blocking(move || controls::set_output(&id)).await?
+    let r = blocking(move || controls::set_output(&id)).await?;
+    hub::wake();
+    r
 }
 
 #[tauri::command]
 async fn set_energy_saver(on: bool) -> Res<()> {
-    blocking(move || controls::set_energy_saver(on)).await?
+    let r = blocking(move || controls::set_energy_saver(on)).await?;
+    hub::wake();
+    r
 }
 
 #[tauri::command]
 async fn set_night_light(on: bool) -> Res<()> {
-    blocking(move || controls::set_night_light(on)).await?
+    let r = blocking(move || controls::set_night_light(on)).await?;
+    hub::wake();
+    r
 }
 
 // ---------- surfaces ----------
@@ -362,8 +407,8 @@ fn voice_listen(app: AppHandle) {
 }
 
 #[tauri::command]
-fn dock_frost(color: u32, state: Option<u32>) {
-    appbar::set_frost_color(color, state.unwrap_or(4));
+fn dock_frost(color: u32) {
+    glass::tint(color);
 }
 
 #[tauri::command]
@@ -484,6 +529,9 @@ pub fn run() {
     }
 
     tauri::Builder::default()
+        // No raw keyboard input: while one of our windows has focus it would keep
+        // keys from our own keyboard hook, and Win + 1-9 (keys.rs) would do nothing.
+        .device_event_filter(tauri::DeviceEventFilter::Always)
         .invoke_handler(tauri::generate_handler![
             get_config,
             save_config,
@@ -495,6 +543,9 @@ pub fn run() {
             launch,
             icon,
             shell_action,
+            dock_apps,
+            tip_show,
+            tip_place,
             set_volume,
             media_control,
             set_radio,
@@ -562,6 +613,8 @@ pub fn run() {
             std::thread::spawn(shell::apps_cached); // warm the launcher
 
             let h = app.handle().clone();
+            levels::spawn();
+            keys::spawn();
             winwatch::spawn(h.clone());
             system::spawn(h.clone());
             media::spawn(h.clone());
@@ -601,6 +654,7 @@ pub fn run() {
                 ("flyout", WindowEvent::Focused(false)) => {
                     flyout::mark_closed();
                     let _ = w.hide();
+                    glass::hide(glass::PANEL);
                     if let Some(wv) = w.app_handle().get_webview_window("flyout") {
                         flyout::render(&wv, false);
                     }

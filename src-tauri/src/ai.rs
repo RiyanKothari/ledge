@@ -546,7 +546,7 @@ pub fn spawn(app: AppHandle) {
                 tick += 1;
                 // Claude Code appends to its log while it streams: a short
                 // tick makes the bars move while you work.
-                std::thread::sleep(Duration::from_secs(4));
+                hub::rest(Duration::from_secs(if crate::appbar::on_screen() { 4 } else { 20 }));
             }
         })
         .expect("spawn ai usage watcher");

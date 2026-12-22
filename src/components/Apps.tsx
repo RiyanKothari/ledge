@@ -1,6 +1,6 @@
 import { Menu } from "@tauri-apps/api/menu";
 import { invoke } from "@tauri-apps/api/core";
-import { useMemo, useRef } from "react";
+import { useEffect, useMemo, useRef } from "react";
 import { call, useIcon, type Config, type Pin, type WinInfo } from "../ipc";
 import { Sortable } from "./Sortable";
 
@@ -179,6 +179,11 @@ function AppButton({ g, cfg, saveCfg }: { g: Group; cfg: Config; saveCfg: (c: Co
 
 export function Apps({ windows, cfg, saveCfg }: { windows: WinInfo[]; cfg: Config; saveCfg: (c: Config) => Promise<void> }) {
   const groups = useMemo(() => buildGroups(cfg.pins ?? [], windows), [cfg.pins, windows]);
+  // Win + 1…9 opens these, in this order (keys.rs).
+  const keys = JSON.stringify(groups.slice(0, 9).map((g) => ({ hwnds: g.windows.map((w) => w.hwnd), launch: g.launchPath })));
+  useEffect(() => {
+    invoke("dock_apps", { apps: JSON.parse(keys) });
+  }, [keys]);
   const pinned = groups.filter((g) => g.pin);
   const byId = new Map(pinned.map((g) => [g.id, g]));
   const running = groups.filter((g) => !g.pin);

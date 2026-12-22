@@ -131,6 +131,8 @@ pub struct Config {
     pub voice_replies: bool,
     /// The first-run welcome tour has been completed (or skipped).
     pub onboarded: bool,
+    /// Win + 1…9 opens the apps on Ledge's dock (needs a keyboard hook, see keys.rs).
+    pub win_number_keys: bool,
     /// Where banners appear: "left", "center" or "right" (top of the screen).
     pub banner_position: String,
 }
@@ -170,6 +172,7 @@ impl Default for Config {
             wake_word: false,
             voice_replies: true,
             onboarded: false,
+            win_number_keys: true,
             banner_position: "right".into(),
         }
     }
