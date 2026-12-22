@@ -12,6 +12,18 @@ window previews, a calendar, and voice commands ("Hey Ledge, open WhatsApp").
    (under *Assets*).
 2. **Run it.** The installer isn't code-signed yet, so Windows may show *"Windows protected your PC"* — click
    **More info → Run anyway**. It installs just for you (no admin needed) in a few seconds.
+   <details><summary>Windows blocked it and there's no "Run anyway"?</summary>
+
+   - **The browser blocked the download** (Edge: *"isn't commonly downloaded"*): open Downloads, hover the file →
+     **⋯ → Keep → Show more → Keep anyway**.
+   - **Still blocked:** right-click the downloaded file → **Properties** → tick **Unblock** at the bottom → **OK**, then
+     run it again.
+   - **"Smart App Control blocked an app"**: Smart App Control blocks every app that isn't code-signed, with no
+     override. Ledge can't be installed on that PC while its installer is unsigned (see
+     [Code signing policy](#code-signing-policy)).
+
+   Each release's SHA-256 is listed under its *Assets*, so you can check the file is the one published here.
+   </details>
 3. **Ledge opens a short welcome tour.** It walks you through:
    - **Your taskbar** — Ledge hides the Windows taskbar and becomes yours. Quitting Ledge always brings the old one back.
    - **Make it yours** — pick a dock style (Black, White, Liquid, iOS, Midnight) and a colour.
@@ -164,11 +176,18 @@ disturb so its own banners don't show too; notifications still arrive and Ledge 
 
 ## Privacy
 
-Everything is read locally. Network calls: Open-Meteo (the city you type), your iCal links; if you
-connect claude.ai, a short-lived hidden page on claude.ai that asks for your usage (your claude.ai session stays in
-Ledge's own web view profile; Ledge never sees your password); and — only if you turn on **Live Claude plan limits** —
-`api.anthropic.com` with the sign-in Claude Code already saved. Ledge never stores, refreshes or sends that sign-in
-anywhere else.
+Ledge has no account, analytics or telemetry, and nothing is sent to its author. Notifications, apps, battery, "Hey
+Ledge" and your voice samples are handled on your PC. Ledge contacts only these services:
+
+| Service | When | What it gets |
+|---|---|---|
+| [LRCLIB](https://lrclib.net) | You open the music player while something is playing | Title, artist and length of what's playing, to find lyrics. There's no switch to turn this off yet. |
+| [Open-Meteo](https://open-meteo.com/en/terms) | You've typed a city for the weather | The city, then its coordinates |
+| Your calendar links | You've added an iCal link | A request to that link |
+| [claude.ai](https://www.anthropic.com/legal/privacy) | You've connected Claude | A short-lived hidden page asks for your usage. The session stays in Ledge's own web view profile; Ledge never sees your password |
+| [api.anthropic.com](https://www.anthropic.com/legal/privacy) | You've turned on **Live Claude plan limits** (off by default) | The sign-in Claude Code already saved. Ledge never stores, refreshes or sends it anywhere else |
+
+As with any web request, each service also sees your IP address.
 
 Tray icons: Ledge keeps a hidden window that receives apps' tray icons and passes every message on to Explorer
 unchanged, so Explorer's own tray stays complete.
@@ -198,3 +217,19 @@ crash. Otherwise run `ledge --restore-taskbar`, or restart Windows Explorer from
 - Energy saver can only switch on while on battery (that's how Windows' setting works).
 - Night light is switched through Windows' own stored setting; Ledge backs it up first to `%APPDATA%\Ledge\nightlight-backup.bin`.
 - Calendar: TZID times are read in this PC's time zone; "2nd Monday"-style rules show only the first occurrence.
+
+## Code signing policy
+
+**Ledge's releases aren't signed yet.** Ledge is applying to the [SignPath Foundation](https://signpath.org), which signs
+open-source projects. If it's accepted, this will apply to every signed release:
+
+- Free code signing provided by [SignPath.io](https://about.signpath.io), certificate by
+  [SignPath Foundation](https://signpath.org). Windows will show SignPath Foundation as the publisher.
+- Signed installers are built from this repository's source by [GitHub Actions](.github/workflows/release.yml), never on
+  someone's own PC, and each release is approved by hand before it's signed.
+- Committer, reviewer and approver: [Riyan Kothari](https://github.com/RiyanKothari).
+- Privacy policy: [Privacy](#privacy).
+
+## Licence
+
+[MIT](LICENSE).

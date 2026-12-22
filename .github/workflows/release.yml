@@ -1,0 +1,143 @@
+# Builds the Ledge installer from source on GitHub's own runners.
+#
+# Signing (SignPath Foundation) switches on once these exist in the repo settings:
+#   variable SIGNPATH_ORGANIZATION_ID, secret SIGNPATH_API_TOKEN
+# Until then this only builds and tests: the unsigned installer is kept as a
+# workflow artifact and no release is touched.
+#
+# Once signing is on, pushing a v* tag signs twice (each needs approving in
+# SignPath): ledge.exe first, then the installer that contains it.
+name: Release build
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 350
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      signed: ${{ steps.check.outputs.signed }}
+    env:
+      SIGN: ${{ vars.SIGNPATH_ORGANIZATION_ID != '' && github.ref_type == 'tag' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+
+      - name: Tag must match the app version
+        if: github.ref_type == 'tag'
+        shell: pwsh
+        run: |
+          $v = (Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version
+          if ("v$v" -ne $env:GITHUB_REF_NAME) { throw "Tag $env:GITHUB_REF_NAME, but tauri.conf.json says $v" }
+
+      - run: npm ci
+      - name: Type-check, Rust tests, UI build
+        run: npm run verify
+      - name: Build ledge.exe
+        run: npx tauri build --ci --no-bundle -- --locked
+
+      - name: Upload ledge.exe for signing
+        id: app
+        if: env.SIGN == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: unsigned-app
+          path: src-tauri/target/release/ledge.exe
+      - name: Sign ledge.exe
+        if: env.SIGN == 'true'
+        uses: signpath/github-action-submit-signing-request@f6fab66967157cd0cb21458b70a4dcf0d0c273eb # v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ledge
+          signing-policy-slug: release-signing
+          artifact-configuration-slug: app
+          github-artifact-id: ${{ steps.app.outputs.artifact-id }}
+          wait-for-completion-timeout-in-seconds: 7200
+          output-artifact-directory: src-tauri/target/release
+
+      # Tauri normally rewrites a marker inside ledge.exe while packaging, which
+      # would break the signature. Only its auto-updater uses it; Ledge has none.
+      - name: Package the installer
+        run: npx tauri bundle --ci --bundles nsis --no-binary-patching
+
+      - name: Upload installer
+        id: setup
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: unsigned-installer
+          path: src-tauri/target/release/bundle/nsis/*-setup.exe
+          if-no-files-found: error
+      - name: Sign installer
+        if: env.SIGN == 'true'
+        uses: signpath/github-action-submit-signing-request@f6fab66967157cd0cb21458b70a4dcf0d0c273eb # v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ledge
+          signing-policy-slug: release-signing
+          artifact-configuration-slug: installer
+          github-artifact-id: ${{ steps.setup.outputs.artifact-id }}
+          wait-for-completion-timeout-in-seconds: 7200
+          output-artifact-directory: signed
+
+      - name: Check what was built
+        id: check
+        shell: pwsh
+        run: |
+          $dir = if ($env:SIGN -eq 'true') { 'signed' } else { 'src-tauri/target/release/bundle/nsis' }
+          $setup = @(Get-ChildItem $dir -Filter *-setup.exe)
+          if ($setup.Count -ne 1) { throw "Expected one installer in $dir, found $($setup.Count)" }
+          7z x $setup[0].FullName -oinside -y | Out-Null
+          # The packaged app must be byte-for-byte the one that was built (and signed).
+          $built = (Get-FileHash src-tauri/target/release/ledge.exe).Hash
+          $packed = (Get-FileHash inside/ledge.exe).Hash
+          if ($built -ne $packed) { throw "The installer's ledge.exe differs from the one that was built" }
+          foreach ($f in $setup[0].FullName, (Resolve-Path inside/ledge.exe).Path) {
+            $s = Get-AuthenticodeSignature $f
+            $i = (Get-Item $f).VersionInfo
+            "$(Split-Path $f -Leaf): $($i.ProductName) $($i.ProductVersion), signature $($s.Status), $((Get-FileHash $f).Hash)"
+            if ($env:SIGN -eq 'true' -and $s.Status -ne 'Valid') { throw "$f isn't validly signed: $($s.StatusMessage)" }
+          }
+          "signed=$env:SIGN" >> $env:GITHUB_OUTPUT
+
+      - name: Upload signed installer
+        if: env.SIGN == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: signed-installer
+          path: signed/*-setup.exe
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    if: needs.build.outputs.signed == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Attach the signed installer to the release
+        run: |
+          gh run download "$GITHUB_RUN_ID" -n signed-installer -D out
+          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 || gh release create "$GITHUB_REF_NAME" --verify-tag --draft --title "Ledge ${GITHUB_REF_NAME#v}" --generate-notes
+          gh release upload "$GITHUB_REF_NAME" out/*-setup.exe --clobber
