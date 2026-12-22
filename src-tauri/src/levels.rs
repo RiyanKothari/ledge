@@ -347,7 +347,10 @@ mod tests {
         for i in 0..20 {
             assert!(p.set(if i % 2 == 0 { near } else { was }));
         }
-        println!("20 steps in {:?}; level {} -> {:?}", t.elapsed(), was, p.get());
+        let took = t.elapsed();
+        // After a burst the panel takes up to ~30 ms to report where it settled.
+        std::thread::sleep(Duration::from_millis(200));
+        println!("20 steps in {took:?}; level {was} -> {:?}", p.get());
         assert_eq!(p.get(), Some(was));
     }
 }
