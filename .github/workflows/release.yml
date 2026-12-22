@@ -21,6 +21,21 @@ concurrency:
   group: release-${{ github.ref }}
 
 jobs:
+  # Runs beside the build to save time; publish waits for both.
+  test:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - run: npm ci
+      - name: Type-check, Rust tests, UI build
+        run: npm run verify
+
   build:
     runs-on: windows-latest
     timeout-minutes: 350
@@ -47,8 +62,6 @@ jobs:
           if ("v$v" -ne $env:GITHUB_REF_NAME) { throw "Tag $env:GITHUB_REF_NAME, but tauri.conf.json says $v" }
 
       - run: npm ci
-      - name: Type-check, Rust tests, UI build
-        run: npm run verify
       - name: Build ledge.exe
         run: npx tauri build --ci --no-bundle -- --locked
 
@@ -126,7 +139,7 @@ jobs:
           if-no-files-found: error
 
   publish:
-    needs: build
+    needs: [test, build]
     if: needs.build.outputs.signed == 'true'
     runs-on: ubuntu-latest
     permissions:
