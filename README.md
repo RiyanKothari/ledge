@@ -8,7 +8,7 @@ window previews, a calendar, and voice commands ("Hey Ledge, open WhatsApp").
 
 **You need:** Windows 11, 64-bit.
 
-1. **Download** `Ledge_0.10.0_x64-setup.exe` from the [latest release](https://github.com/RiyanKothari/ledge/releases/latest)
+1. **Download** `Ledge_0.11.0_x64-setup.exe` from the [latest release](https://github.com/RiyanKothari/ledge/releases/latest)
    (under *Assets*).
 2. **Run it.** The installer isn't code-signed yet, so Windows may show *"Windows protected your PC"* — click
    **More info → Run anyway**. It installs just for you (no admin needed) in a few seconds.
@@ -59,6 +59,23 @@ Settings (right-click the dock → Ledge settings) can show the welcome tour aga
 ### Found a bug?
 
 Open an issue on this repo (what you did, what happened, a screenshot if you can) or tell Riyan.
+
+## What's new in 0.11
+
+- **"Hey Ledge", rebuilt.** Ledge now has its own speech engine, running entirely on your PC, in place of Windows'. Two
+  separate models have to agree (or your voice match does) before it wakes, to stop talk and
+  music in the room from setting it off.
+- **It understands what you mean**, not fixed phrases: "could you turn it down a bit", "pause and lower the volume", "play
+  something on Spotify", "search for…", "ask Claude…".
+- **Clear glass everywhere.** The dock, panels, banners and Settings take on the light of your wallpaper where they used to
+  go black over dark apps, and turn smoky over bright ones so text stays readable.
+- **New Control Center** with tall brightness and volume sliders, and one calmer, rounder look across every panel.
+- **WhatsApp's widget is its icon**: click it like any app, hover it for its window. It opens out when a message arrives,
+  within a fraction of a second, and WhatsApp no longer appears twice.
+- **Claude's numbers**: a weekly limit no longer shows on the 5-hour bar or lingers after it's lifted, estimates are marked
+  "~", and Ledge tells you plainly when claude.ai needs you to sign in again.
+- **Open Claude** and **Open Spotify** from their panels.
+- The download is larger (it carries the speech models).
 
 ## What's new in 0.10
 
@@ -203,6 +220,7 @@ Ledge" and your voice samples are handled on your PC. Ledge contacts only these 
 | [Open-Meteo](https://open-meteo.com/en/terms) | You've typed a city for the weather | The city, then its coordinates |
 | Your calendar links | You've added an iCal link | A request to that link |
 | [claude.ai](https://www.anthropic.com/legal/privacy) | You've connected Claude | A short-lived hidden page asks for your usage. The session stays in Ledge's own web view profile; Ledge never sees your password |
+| Google, claude.ai or Spotify | You say "search for…", "ask Claude…" or "play…" | The words you asked for, opened in your browser or in Spotify |
 | [api.anthropic.com](https://www.anthropic.com/legal/privacy) | You've turned on **Live Claude plan limits** (off by default) | The sign-in Claude Code already saved. Ledge never stores, refreshes or sends it anywhere else |
 
 As with any web request, each service also sees your IP address.
@@ -210,6 +228,9 @@ As with any web request, each service also sees your IP address.
 Number keys: Windows only lets a program take over Win + 1–9 with a keyboard hook. Ledge's looks for one thing, a number
 key pressed while the Windows key is held, and passes every other key straight on. Nothing you type is stored, logged or
 sent. Turning *Win + 1–9 opens dock apps* off in Settings removes the hook.
+
+Voice: with "Hey Ledge" on, the microphone stays open and Ledge listens on your PC only. Sound is held in memory for a few
+seconds and dropped. If you've set up voice match, clips of you saying "Hey Ledge" are kept in `%APPDATA%\Ledge\voice`.
 
 Glass: to bend the desktop into its rim, Ledge reads the pixels of a thin strip of screen around its own windows while they
 are showing. They stay in memory for that one drawing and are never saved or sent.
@@ -221,6 +242,7 @@ unchanged, so Explorer's own tray stays complete.
 
 ```bash
 npm install
+npm run voice:fetch   # once: the speech engine and models, checked by hash
 npm run desktop
 ```
 
@@ -257,4 +279,6 @@ open-source projects. If it's accepted, this will apply to every signed release:
 
 ## Licence
 
-[MIT](LICENSE).
+[MIT](LICENSE). The installer also carries ([notices](src-tauri/licenses/THIRD-PARTY.txt)) [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx) and its wake-word model
+(Apache-2.0), [ONNX Runtime](https://github.com/microsoft/onnxruntime) (MIT) and the English
+[Moonshine](https://github.com/moonshine-ai/moonshine) speech model (MIT).

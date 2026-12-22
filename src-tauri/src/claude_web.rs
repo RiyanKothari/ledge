@@ -48,7 +48,11 @@ fn script(mode: &str) -> String {
   const get = (u) => fetch(u, {{ credentials: "include", headers: {{ accept: "application/json" }} }});
   async function usage() {{
     const r = await get("/api/organizations");
-    if (!r.ok) return {{ signedIn: false, status: r.status }};
+    if (!r.ok) {{
+      // Signed out answers in JSON; a page in the way (a browser check, an outage) doesn't.
+      const json = await r.text().then((t) => {{ try {{ JSON.parse(t); return true; }} catch {{ return false; }} }});
+      return {{ signedIn: !(r.status === 401 || (r.status === 403 && json)), status: r.status }};
+    }}
     const orgs = await r.json();
     if (!Array.isArray(orgs) || !orgs.length) return {{ signedIn: false, status: 0 }};
     const org = orgs.find((o) => (o.capabilities || []).some((c) => /max|pro|team|enterprise/i.test(c))) || orgs[0];
@@ -93,9 +97,13 @@ pub fn apply(report: &str) -> bool {
     st.error = Some(if let Some(e) = v.get("error").and_then(Value::as_str) {
         format!("claude.ai didn't answer ({e})")
     } else if !signed_in {
-        "Signed out of claude.ai — reconnect in Settings".into()
+        "Signed out of claude.ai".into()
     } else {
-        format!("claude.ai said {}", v.get("status").and_then(Value::as_i64).unwrap_or(0))
+        match v.get("status").and_then(Value::as_i64).unwrap_or(0) {
+            403 => "claude.ai wants to check the browser first".into(),
+            429 => "claude.ai is asking Ledge to slow down".into(),
+            s => format!("claude.ai answered with error {s}"),
+        }
     });
     signed_in
 }
@@ -216,5 +224,7 @@ mod tests {
         assert!(s.error.is_none());
         assert!(!apply(r#"{"signedIn":false,"status":401}"#));
         assert!(state().error.unwrap().contains("Signed out"));
+        assert!(apply(r#"{"signedIn":true,"status":403}"#));
+        assert!(!state().error.unwrap().contains("Signed out"), "a browser check isn't a sign-out");
     }
 }

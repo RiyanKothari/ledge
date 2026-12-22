@@ -13,7 +13,7 @@ use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Dwm::{DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute};
 use windows::Win32::UI::WindowsAndMessaging::{
     GWL_EXSTYLE, GetWindowLongPtrW, GetWindowRect, HWND_TOPMOST, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SetWindowLongPtrW,
-    SW_HIDE, SetWindowPos, ShowWindow, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    IsWindowVisible, SW_HIDE, SetWindowPos, ShowWindow, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
 };
 
 const GAP: i32 = 10;
@@ -109,8 +109,10 @@ pub fn blur_behind(h: HWND, state: u32, color: u32) {
         let Ok(user32) = GetModuleHandleW(w!("user32.dll")) else { return };
         let Some(f) = GetProcAddress(user32, s!("SetWindowCompositionAttribute")) else { return };
         let f: SetWca = std::mem::transmute(f);
-        // ACCENT_ENABLE_ACRYLICBLURBEHIND, tint 0xAABBGGRR: a dark, mostly clear pane.
-        let mut accent = Accent { state, flags: 2, color, animation: 0 };
+        // Tint 0xAABBGGRR. Not the usual flags = 2: with it Windows gives the glass the
+        // tint's own brightness (measured: 80% of it, at any opacity), so a dark tint
+        // makes a black slab and a light one milk. Without it, opacity means opacity.
+        let mut accent = Accent { state, flags: 0, color, animation: 0 };
         let mut data = Data { attribute: 19, data: &mut accent, size: size_of::<Accent>() };
         let _ = f(h, &mut data);
     }
@@ -253,6 +255,10 @@ pub fn toast(app: &AppHandle, show: bool, height: Option<f64>) -> tauri::Result<
                 "center" => (g.mon_left + g.mon_right - pw) / 2,
                 _ => g.mon_right - m - pw,
             };
+            // Only while it's away: looking now would see the banner itself.
+            if !IsWindowVisible(h).as_bool() {
+                acrylic(h, crate::glass::tint_at(x, g.mon_top + m, pw, ph));
+            }
             let _ = SetWindowPos(h, Some(HWND_TOPMOST), x, g.mon_top + m, pw, ph, SWP_NOACTIVATE);
             let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
         }

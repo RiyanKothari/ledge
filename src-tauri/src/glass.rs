@@ -168,6 +168,12 @@ impl Backdrop {
         b
     }
 
+    /// How bright it is on the whole, 0–255.
+    fn luma(&self) -> f32 {
+        let sum: u64 = self.soft.iter().map(|p| (54 * ((p >> 16) & 255) + 183 * ((p >> 8) & 255) + 19 * (p & 255)) as u64).sum();
+        if self.soft.is_empty() { 60.0 } else { sum as f32 / 256.0 / self.soft.len() as f32 }
+    }
+
     /// Size of the soft picture.
     fn cells(&self) -> (usize, usize) {
         ((self.w as usize).div_ceil(CELL), (self.h as usize).div_ceil(CELL))
@@ -346,7 +352,7 @@ impl Look {
     /// From the frost's 0xAABBGGRR tint. The clear rim wants a little more of it than the frost.
     fn from_abgr(c: u32) -> Self {
         let ch = |s: u32| ((c >> s) & 255) as f32;
-        Look { tint: [ch(0), ch(8), ch(16)], amount: (0.08 + ch(24) / 255.0 * 1.6).min(0.5) }
+        Look { tint: [ch(0), ch(8), ch(16)], amount: (0.05 + ch(24) / 255.0 * 0.85).min(0.5) }
     }
 }
 
@@ -449,6 +455,8 @@ fn draw(shape: &Shape, back: &Backdrop, origin: (i32, i32), liq: &Liquid, look: 
 struct Pane {
     frost: isize,
     lens: isize,
+    /// The frost's tint now, 0xAABBGGRR.
+    tint: u32,
     radius: f32,
     /// The glass on screen: left, top, width, height (px).
     rect: (i32, i32, i32, i32),
@@ -470,15 +478,79 @@ static STATE: Mutex<Vec<Pane>> = Mutex::new(Vec::new());
 static CHANGED: Condvar = Condvar::new();
 /// The dock's tint, 0xAABBGGRR (set by the dock page from the chosen style).
 static TINT: AtomicU32 = AtomicU32::new(0x0E1C1818);
-/// The panels' tint: a little darker, so text reads over anything.
-const PANEL_TINT: u32 = 0x4C1A1414;
+/// The colour of the light in the room, 0xRRGGBB: the wallpaper's, softened.
+static AMBIENT: AtomicU32 = AtomicU32::new(0x6E7890);
+
+/// The frost's tint for what's behind it, 0xAABBGGRR. A fixed dark tint turns
+/// glass over a dark app into a black slab. Real glass catches the light of the
+/// room, so over dark things it takes on the wallpaper's colour, over bright
+/// things it turns smoky enough for white text, and in between it stays clear.
+fn mood(kind: usize, behind: f32) -> u32 {
+    let chosen = TINT.load(Ordering::SeqCst);
+    // A style (or your own opacity) that asks for a solid tint gets it.
+    if kind == DOCK && chosen >> 24 > 0x40 {
+        return chosen;
+    }
+    let dark = 1.0 - smooth(50.0, 140.0, behind);
+    let bright = smooth(110.0, 215.0, behind);
+    let amount = 0.08 + 0.24 * dark + 0.44 * bright;
+    let room = AMBIENT.load(Ordering::SeqCst);
+    let mix = |sh: u32, smoke: f32| (((room >> sh) & 255) as f32 * (1.0 - bright) + smoke * bright) as u32;
+    ((amount * 255.0) as u32) << 24 | mix(0, 30.0) << 16 | mix(8, 22.0) << 8 | mix(16, 22.0)
+}
+
+/// Brings a wallpaper's average colour to the brightness of soft light, a
+/// little more vivid (averages come out greyish).
+fn room_light(rgb: [f32; 3]) -> u32 {
+    let luma = |c: [f32; 3]| 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+    let l = luma(rgb).max(1.0);
+    let vivid = rgb.map(|v| (v / l * 118.0 - 118.0) * 1.35 + 118.0);
+    // A pale cool grey for wallpapers without colour, and as a leaven for all.
+    let out: Vec<u32> = vivid.iter().zip([108.0, 118.0, 140.0]).map(|(v, g)| (v * 0.75 + g * 0.25).clamp(40.0, 190.0) as u32).collect();
+    out[0] << 16 | out[1] << 8 | out[2]
+}
+
+/// Reads the wallpaper's colour, now and every few minutes (it may be a slideshow).
+fn watch_wallpaper() {
+    let _ = std::thread::Builder::new().name("ledge-light".into()).spawn(|| loop {
+        let colour = crate::shell::wallpaper_colour();
+        if let Some(c) = colour {
+            AMBIENT.store(room_light(c), Ordering::SeqCst);
+        }
+        // Right after sign-in Windows may not have the picture ready yet.
+        std::thread::sleep(Duration::from_secs(if colour.is_some() { 180 } else { 5 }));
+    });
+}
+
+/// The tint for a window with its own frost (banners, the voice card).
+pub fn tint_at(x: i32, y: i32, w: i32, h: i32) -> u32 {
+    let behind = Grab::new(w, h).map(|mut g| {
+        g.take(x, y);
+        Backdrop::new((x, y, w, h), g.pixels().to_vec()).luma()
+    });
+    mood(PANEL, behind.unwrap_or(60.0))
+}
+
+/// Retints a pane's frost if what's behind it now calls for it. Returns what to
+/// apply once the lock is released.
+fn retint(kind: usize, p: &mut Pane) -> Option<(isize, u32)> {
+    let want = mood(kind, p.back.luma());
+    let far = [0, 8, 16, 24].iter().any(|sh| ((want >> sh) & 255).abs_diff((p.tint >> sh) & 255) > 5);
+    far.then(|| {
+        p.tint = want;
+        p.dirty = true;
+        (p.frost, want)
+    })
+}
+
+fn apply_tint(todo: Option<(isize, u32)>) {
+    if let Some((frost, color)) = todo {
+        crate::flyout::blur_behind(HWND(frost as *mut _), 4, color);
+    }
+}
 
 fn state() -> MutexGuard<'static, Vec<Pane>> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-fn tint_of(kind: usize) -> u32 {
-    if kind == DOCK { TINT.load(Ordering::SeqCst) } else { PANEL_TINT }
 }
 
 unsafe extern "system" fn plain_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -509,7 +581,8 @@ fn window(layered: bool, owner: Option<HWND>) -> Option<HWND> {
 pub fn attach(kind: usize, content: HWND, radius: f32) {
     let Some(frost) = window(false, None) else { return };
     let Some(lens) = window(true, Some(frost)) else { return };
-    crate::flyout::blur_behind(frost, 4, tint_of(kind));
+    let tint = mood(kind, 60.0);
+    crate::flyout::blur_behind(frost, 4, tint);
     unsafe {
         let set = |h: HWND, corner: windows::Win32::Graphics::Dwm::DWM_WINDOW_CORNER_PREFERENCE| {
             let _ = DwmSetWindowAttribute(h, DWMWA_WINDOW_CORNER_PREFERENCE, &corner as *const _ as *const _, size_of_val(&corner) as u32);
@@ -527,7 +600,7 @@ pub fn attach(kind: usize, content: HWND, radius: f32) {
         st.resize_with(PANES, Pane::default);
         start();
     }
-    st[kind] = Pane { frost: frost.0 as isize, lens: lens.0 as isize, radius, scale: 1.0, ..Default::default() };
+    st[kind] = Pane { tint, frost: frost.0 as isize, lens: lens.0 as isize, radius, scale: 1.0, ..Default::default() };
 }
 
 /// Retints the dock (live while you try styles in Settings).
@@ -535,13 +608,12 @@ pub fn tint(color: u32) {
     if TINT.swap(color, Ordering::SeqCst) == color {
         return;
     }
-    let frost = {
+    let todo = {
         let mut st = state();
         let Some(p) = st.get_mut(DOCK) else { return };
-        p.dirty = true;
-        p.frost
+        retint(DOCK, p)
     };
-    crate::flyout::blur_behind(HWND(frost as *mut _), 4, color);
+    apply_tint(todo);
     CHANGED.notify_all();
 }
 
@@ -607,10 +679,14 @@ pub fn prepare(kind: usize, x: i32, y: i32, w: i32, h: i32, scale: f64) {
     let v = view(x, y, w, h, scale as f32);
     let Some(mut g) = Grab::new(v.2, v.3) else { return };
     g.take(v.0, v.1);
-    let mut st = state();
-    let Some(p) = st.get_mut(kind).filter(|p| p.lens != 0) else { return };
-    p.back = Backdrop::new(v, g.pixels().to_vec());
-    p.dirty = true;
+    let todo = {
+        let mut st = state();
+        let Some(p) = st.get_mut(kind).filter(|p| p.lens != 0) else { return };
+        p.back = Backdrop::new(v, g.pixels().to_vec());
+        p.dirty = true;
+        retint(kind, p)
+    };
+    apply_tint(todo);
 }
 
 /// The glass just arrived: let it slosh.
@@ -711,6 +787,7 @@ impl Grab {
 
 fn start() {
     std::thread::Builder::new().name("ledge-glass".into()).spawn(render_loop).expect("spawn glass");
+    watch_wallpaper();
     std::thread::Builder::new().name("ledge-glass-eye".into()).spawn(watch_loop).expect("spawn glass eye");
 }
 
@@ -757,6 +834,9 @@ fn watch_loop() {
             if !same || p.back.update(g.pixels(), Some(hole)) {
                 p.dirty = true;
                 changed = true;
+                let todo = retint(kind, p);
+                drop(st);
+                apply_tint(todo);
             }
         }
         if changed {
@@ -813,7 +893,7 @@ fn render_loop() {
                 }
                 let Some(s) = slot.as_mut() else { continue };
                 let origin = (p.rect.0 - shape.pad, p.rect.1 - shape.pad);
-                let Some(range) = draw(shape, &p.back, origin, &p.liquid, Look::from_abgr(tint_of(kind)), &mut p.drawn, s.pixels()) else { continue };
+                let Some(range) = draw(shape, &p.back, origin, &p.liquid, Look::from_abgr(p.tint), &mut p.drawn, s.pixels()) else { continue };
                 (p.lens, range)
             };
             if let Some(s) = &surfaces[kind] {
@@ -924,6 +1004,24 @@ mod tests {
     }
 
     #[test]
+    fn frost_is_never_black_and_white_text_always_reads() {
+        // What the frost looks like in the end over a plain backdrop of brightness `b`.
+        for kind in [DOCK, PANEL] {
+            let seen = |b: f32| {
+                let t = mood(kind, b);
+                let a = (t >> 24) as f32 / 255.0;
+                b * (1.0 - a) + ((t >> 8) & 255) as f32 * a
+            };
+            assert!(seen(0.0) > 28.0, "over black: {}", seen(0.0));
+            assert!(seen(255.0) < 165.0, "over white: {}", seen(255.0));
+            assert!((seen(100.0) - 100.0).abs() < 12.0, "clear in between: {}", seen(100.0));
+        }
+        // A dark blue wallpaper gives a soft blue light, a grey one a cool grey.
+        let c = room_light([10.0, 20.0, 60.0]);
+        assert!(c & 255 > (c >> 16) + 40, "{c:06x}");
+    }
+
+    #[test]
     fn colours_never_exceed_their_alpha() {
         let mut l = Liquid::default();
         l.push(0.3, 0.1, 90.0);
@@ -1014,7 +1112,7 @@ mod tests {
             let mut out = vec![0u32; (shape.lw * shape.lh) as usize];
             let t = Instant::now();
             for _ in 0..50 {
-                draw(&shape, &back, (m - shape.pad, m - shape.pad), &l, Look::from_abgr(if name == "panel" { PANEL_TINT } else { 0x0E1C1818 }), &mut Vec::new(), &mut out);
+                draw(&shape, &back, (m - shape.pad, m - shape.pad), &l, Look::from_abgr(mood(if name == "panel" { PANEL } else { DOCK }, back.luma())), &mut Vec::new(), &mut out);
             }
             println!("{name}: {:.2} ms a frame, {} px", t.elapsed().as_secs_f64() * 20.0, shape.px.len());
             // Stand-in for the frost: a crude blur of the same picture.

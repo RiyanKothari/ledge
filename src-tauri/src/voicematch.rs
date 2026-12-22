@@ -1,19 +1,17 @@
 //! Voice match: recognises *your* "Hey Ledge" from samples of your voice.
 //!
-//! Windows' recogniser is generic; quick or accented "Hey Ledge" often comes
-//! out as "hey edge" or just "hey". This listens to the microphone itself
-//! (16 kHz, on this PC only), turns sound into MFCC features and, ten times a
-//! second, compares the last 1.2 s with your samples using dynamic time
-//! warping. A close match wakes Ledge directly; a weaker one vouches for what
-//! Windows heard. Samples live in %APPDATA%\Ledge\voice\*.wav; Ledge adds one
-//! whenever Windows clearly hears "Hey Ledge" but the match missed it, so it
-//! keeps learning your voice. Nothing is uploaded.
+//! A wake word model is generic; quick or accented "Hey Ledge" can come out as
+//! "village". This turns the microphone stream (ear.rs) into MFCC features and,
+//! ten times a second, compares the last 1.2 s with your samples using dynamic
+//! time warping. On its own a match only makes Ledge pay attention; together
+//! with the wake word model it wakes Ledge. Samples live in
+//! %APPDATA%\Ledge\voice\*.wav; Ledge adds one whenever you woke it and gave a
+//! command but this missed it, so it keeps learning your voice. Nothing is
+//! uploaded.
 
 use crate::config;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
 
 pub const SR: usize = 16_000;
 const HOP: usize = 160; // 10 ms
@@ -359,153 +357,63 @@ fn log(s: &str) {
 
 // ---------- live listening ----------
 
-static RUNNING: AtomicBool = AtomicBool::new(false);
-static WANTED: AtomicBool = AtomicBool::new(false);
-/// The last few seconds of microphone audio (for learning new samples).
-static RECENT: Mutex<Vec<f64>> = Mutex::new(Vec::new());
-
-/// Starts listening (if not already). `on_match(strong, score)` runs on each match.
-pub fn start(on_match: impl Fn(bool, f64) + Send + 'static) {
-    WANTED.store(true, Ordering::SeqCst);
-    if RUNNING.swap(true, Ordering::SeqCst) {
-        return;
-    }
-    std::thread::spawn(move || {
-        unsafe {
-            let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
-        }
-        if MODEL.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
-            reload();
-        }
-        while WANTED.load(Ordering::SeqCst) {
-            if let Err(e) = capture(&on_match) {
-                log(&format!("voice match: microphone stopped ({e}); retrying"));
-            }
-            std::thread::sleep(Duration::from_secs(2));
-        }
-        RUNNING.store(false, Ordering::SeqCst);
-    });
-}
-
-pub fn stop() {
-    WANTED.store(false, Ordering::SeqCst);
-}
-
-fn capture(on_match: &impl Fn(bool, f64)) -> windows::core::Result<()> {
-    use windows::Win32::Media::Audio::{
-        AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, IAudioCaptureClient,
-        IAudioClient, IMMDeviceEnumerator, MMDeviceEnumerator, WAVEFORMATEX, eCapture, eConsole,
-    };
-    use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance};
-    unsafe {
-        let en: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
-        let dev = en.GetDefaultAudioEndpoint(eCapture, eConsole)?;
-        let client: IAudioClient = dev.Activate(CLSCTX_ALL, None)?;
-        let fmt = WAVEFORMATEX { wFormatTag: 1, nChannels: 1, nSamplesPerSec: SR as u32, nAvgBytesPerSec: SR as u32 * 2, nBlockAlign: 2, wBitsPerSample: 16, cbSize: 0 };
-        client.Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, 2_000_000, 0, &fmt, None)?;
-        let cap: IAudioCaptureClient = client.GetService()?;
-        client.Start()?;
-        let _stop = scopeguard(|| {
-            let _ = client.Stop();
-        });
-
-        let mut pending: Vec<f64> = Vec::new(); // pre-emphasised samples not yet framed
-        let mut last_raw = 0.0;
-        let mut feats: Vec<Frame> = Vec::new();
-        let mut energy: Vec<f64> = Vec::new();
-        let mut since_check = 0usize;
-        let mut cooldown_until = Instant::now();
-        let mut rescan = Instant::now();
-        while WANTED.load(Ordering::SeqCst) {
-            std::thread::sleep(Duration::from_millis(30));
-            // Pick up a newly chosen default microphone.
-            if rescan.elapsed() > Duration::from_secs(10) {
-                rescan = Instant::now();
-                if let Ok(d) = en.GetDefaultAudioEndpoint(eCapture, eConsole) {
-                    if d.GetId().ok().map(|p| p.to_string().unwrap_or_default()) != dev.GetId().ok().map(|p| p.to_string().unwrap_or_default()) {
-                        return Ok(());
-                    }
-                }
-            }
-            let mut fresh: Vec<f64> = Vec::new();
-            loop {
-                let n = cap.GetNextPacketSize()?;
-                if n == 0 {
-                    break;
-                }
-                let mut data = std::ptr::null_mut();
-                let (mut frames, mut flags) = (0u32, 0u32);
-                cap.GetBuffer(&mut data, &mut frames, &mut flags, None, None)?;
-                if flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0 || data.is_null() {
-                    fresh.extend(std::iter::repeat_n(0.0, frames as usize));
-                } else {
-                    let s = std::slice::from_raw_parts(data as *const i16, frames as usize);
-                    fresh.extend(s.iter().map(|&v| v as f64));
-                }
-                cap.ReleaseBuffer(frames)?;
-            }
-            if fresh.is_empty() {
-                continue;
-            }
-            {
-                let mut r = RECENT.lock().unwrap_or_else(|e| e.into_inner());
-                r.extend_from_slice(&fresh);
-                let keep = 3 * SR;
-                if r.len() > keep {
-                    let cut = r.len() - keep;
-                    r.drain(..cut);
-                }
-            }
-            for v in fresh {
-                pending.push(v - 0.97 * last_raw);
-                last_raw = v;
-            }
-            while pending.len() >= WIN {
-                let (f, e) = frame_features(&pending[..WIN]);
-                feats.push(f);
-                energy.push(e);
-                pending.drain(..HOP);
-                since_check += 1;
-            }
-            let keep = 300; // 3 s of frames, for the noise floor
-            if feats.len() > keep {
-                let cut = feats.len() - keep;
-                feats.drain(..cut);
-                energy.drain(..cut);
-            }
-            if since_check < 10 || feats.len() < 40 || Instant::now() < cooldown_until {
-                continue;
-            }
-            since_check = 0;
-            let model = MODEL.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(m) = model.as_ref() else { continue };
-            let v = voiced(&energy, percentile(&energy, 0.1));
-            let s = score_window(&m.templates, &feats, &v, feats.len());
-            if s < m.weak {
-                let strong = s < m.strong;
-                drop(model);
-                cooldown_until = Instant::now() + Duration::from_millis(if strong { 2000 } else { 600 });
-                on_match(strong, s);
-            }
-        }
-    }
-    Ok(())
-}
-
-struct Guard<F: FnMut()>(F);
-impl<F: FnMut()> Drop for Guard<F> {
-    fn drop(&mut self) {
-        (self.0)();
+pub fn ensure_loaded() {
+    if MODEL.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
+        reload();
     }
 }
-fn scopeguard<F: FnMut()>(f: F) -> Guard<F> {
-    Guard(f)
+
+/// Compares a live stream with your samples.
+#[derive(Default)]
+pub struct Matcher {
+    pending: Vec<f64>, // pre-emphasised samples not yet framed
+    last_raw: f64,
+    feats: Vec<Frame>,
+    energy: Vec<f64>,
+    since_check: usize,
+    rest: usize,
 }
 
-/// Saves the last thing you said (if it looks like a short phrase) as a new
-/// sample, keeping at most MAX_AUTO learned ones, and rebuilds the model.
-pub fn learn_last() -> bool {
-    let audio = RECENT.lock().unwrap_or_else(|e| e.into_inner()).clone();
+impl Matcher {
+    /// Hears more audio (-1 to 1). On a match: (a strong one, its score).
+    pub fn hear(&mut self, x: &[f32]) -> Option<(bool, f64)> {
+        for v in x {
+            let v = *v as f64 * 32768.0;
+            self.pending.push(v - 0.97 * self.last_raw);
+            self.last_raw = v;
+        }
+        while self.pending.len() >= WIN {
+            let (f, e) = frame_features(&self.pending[..WIN]);
+            self.feats.push(f);
+            self.energy.push(e);
+            self.pending.drain(..HOP);
+            self.since_check += 1;
+            self.rest = self.rest.saturating_sub(1);
+        }
+        // 3 s of frames, for the noise floor.
+        let cut = self.feats.len().saturating_sub(300);
+        self.feats.drain(..cut);
+        self.energy.drain(..cut);
+        if self.since_check < 10 || self.feats.len() < 40 || self.rest > 0 {
+            return None;
+        }
+        self.since_check = 0;
+        let model = MODEL.lock().unwrap_or_else(|e| e.into_inner());
+        let m = model.as_ref()?;
+        let v = voiced(&self.energy, percentile(&self.energy, 0.1));
+        let s = score_window(&m.templates, &self.feats, &v, self.feats.len());
+        if s >= m.weak {
+            return None;
+        }
+        let strong = s < m.strong;
+        self.rest = if strong { 200 } else { 60 };
+        Some((strong, s))
+    }
+}
+
+/// Saves a "Hey Ledge" (if the clip ends in a short phrase) as a new sample, keeping at most MAX_AUTO learned ones, and rebuilds the model.
+pub fn learn(clip: &[f32]) -> bool {
+    let audio: Vec<f64> = clip.iter().map(|v| *v as f64 * 32768.0).collect();
     if audio.len() < SR {
         return false;
     }

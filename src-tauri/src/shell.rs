@@ -24,7 +24,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore;
 use windows::Win32::UI::Shell::{
-    IShellItemImageFactory, IShellLinkW, SHCreateItemFromParsingName, SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY,
+    IShellItemImageFactory, IShellLinkW, SHCreateItemFromParsingName, SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY, SIIGBF_THUMBNAILONLY,
     ShellExecuteW, ShellLink,
 };
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
@@ -594,6 +594,22 @@ pub fn wallpaper() -> Wallpaper {
     w
 }
 
+/// The desktop wallpaper's average colour (red, green, blue; 0–255).
+pub fn wallpaper_colour() -> Option<[f32; 3]> {
+    let path = wallpaper_path()?;
+    run(move || unsafe {
+        let factory: IShellItemImageFactory = SHCreateItemFromParsingName(&HSTRING::from(path.as_os_str()), None).ok()?;
+        let hbm = factory.GetImage(SIZE { cx: 48, cy: 48 }, SIIGBF_THUMBNAILONLY).ok()?;
+        let px = bitmap_bgra(hbm);
+        let _ = DeleteObject(HGDIOBJ(hbm.0));
+        let (.., px) = px?;
+        let n = (px.len() / 4).max(1) as f32;
+        let sum = |i: usize| px.iter().skip(i).step_by(4).map(|v| *v as f32).sum::<f32>() / n;
+        Some([sum(2), sum(1), sum(0)])
+    })
+    .flatten()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -607,6 +623,13 @@ mod tests {
         for id in ["Chrome.UserData.Profile19", "Chrome.UserData.Profile16", "Chrome.UserData.Profile13"] {
             println!("{id}: shortcut={:?} profile={:?}", shortcut_for(id), browser_profile(id));
         }
+    }
+
+    #[test]
+    #[ignore = "reads this PC's wallpaper"]
+    fn live_wallpaper_colour() {
+        let c = wallpaper_colour().expect("a wallpaper colour");
+        println!("wallpaper colour {c:?}");
     }
 
     #[test]

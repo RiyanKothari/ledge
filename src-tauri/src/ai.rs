@@ -88,6 +88,10 @@ pub struct ClaudeUsage {
     pub five_hour_limit: Option<u64>,
     /// Real weekly limit in tokens, learned the same way.
     pub week_limit: Option<u64>,
+    /// When the weekly limit resets, and the tokens used since it last did.
+    /// Known once a weekly refusal has told us which day the week starts on.
+    pub week_resets_at: Option<i64>,
+    pub week_window_tokens: Option<u64>,
     /// When the last limit hit happened (the calibration's date).
     pub calibrated_at: Option<i64>,
     /// Set while a limit is in force: requests are refused until then.
@@ -209,14 +213,23 @@ pub fn summarize(entries: &[Entry], hits: &[LimitHit], now: i64) -> ClaudeUsage 
         let used: u64 = list.iter().filter(|e| e.ts >= block.start && e.ts <= h.ts).map(|e| e.tokens).sum();
         (used > 0).then_some((used, h.ts))
     });
-    let wk = latest("seven_day").and_then(|h| {
-        let used: u64 = list.iter().filter(|e| e.ts > h.ts - 7 * DAY && e.ts <= h.ts).map(|e| e.tokens).sum();
-        (used > 0).then_some((used, h.ts))
+    // Requests that went through after a refusal, before its reset time: the
+    // limit was lifted early (a new plan, extra usage, a reset by Anthropic).
+    let lifted = |h: &LimitHit| list.iter().any(|e| e.tokens > 0 && e.ts > h.ts + 60_000 && h.resets_at.is_none_or(|r| e.ts < r));
+    let used_between = |from: i64, to: i64| list.iter().filter(|e| e.ts > from && e.ts <= to).map(|e| e.tokens).sum::<u64>();
+    // The week's limit and start day both come from that refusal, so neither holds once it was lifted.
+    let weekly = latest("seven_day").filter(|h| !lifted(h));
+    let wk = weekly.and_then(|h| {
+        let used = used_between(h.resets_at.unwrap_or(h.ts) - if h.resets_at.is_some() { 7 * DAY } else { 0 }, h.ts);
+        (h.resets_at.is_some() && used > 0).then_some((used, h.ts))
     });
-    let blocking = hits.iter().filter(|h| h.resets_at.is_some_and(|r| r > now)).max_by_key(|h| h.resets_at);
+    let week_resets_at = weekly.and_then(|h| h.resets_at).map(|r| if r > now { r } else { r + ((now - r) / (7 * DAY) + 1) * 7 * DAY });
+    let blocking = hits.iter().filter(|h| h.resets_at.is_some_and(|r| r > now) && !lifted(h)).max_by_key(|h| h.resets_at);
     ClaudeUsage {
         five_hour_limit: five.map(|f| f.0),
         week_limit: wk.map(|w| w.0),
+        week_resets_at,
+        week_window_tokens: week_resets_at.map(|r| used_between(r - 7 * DAY, now)),
         calibrated_at: five.map(|f| f.1).max(wk.map(|w| w.1)),
         limited_until: blocking.and_then(|h| h.resets_at),
         limited_kind: blocking.map(|h| h.kind.clone()),
@@ -625,6 +638,24 @@ mod tests {
         assert_eq!(after.limited_until, None);
         assert_eq!(after.session_tokens, 50);
         assert!(parse_limit_line(r#"{"rate_limit_info":{"status":"allowed"}}"#).is_none());
+    }
+
+    #[test]
+    fn a_weekly_limit_stays_on_the_week_and_ends_when_lifted() {
+        let t0 = 1_700_000_000_000;
+        let e = |id: &str, t: i64, n: u64| Entry { id: id.into(), ts: t, tokens: n, model: String::new() };
+        let hit = LimitHit { ts: t0, kind: "seven_day".into(), resets_at: Some(t0 + 2 * DAY) };
+        let used = vec![e("old", t0 - 6 * DAY, 900), e("a", t0 - 4 * DAY, 300), e("b", t0 - HOUR, 200)];
+        let u = summarize(&used, &[hit.clone()], t0 + HOUR);
+        assert_eq!((u.limited_until, u.limited_kind.as_deref()), (Some(t0 + 2 * DAY), Some("seven_day")));
+        // Counted from the start of that week, not over the last seven days.
+        assert_eq!((u.week_limit, u.week_window_tokens, u.week_resets_at), (Some(500), Some(500), Some(t0 + 2 * DAY)));
+        // Next week: the same limit, a fresh count, the next reset.
+        let next = summarize(&[used.clone(), vec![e("c", t0 + 3 * DAY, 50)]].concat(), &[hit.clone()], t0 + 4 * DAY);
+        assert_eq!((next.limited_until, next.week_window_tokens, next.week_resets_at), (None, Some(50), Some(t0 + 9 * DAY)));
+        // Claude answered again before the reset: no longer limited, and that week's numbers mean nothing.
+        let lifted = summarize(&[used, vec![e("d", t0 + 2 * HOUR, 70)]].concat(), &[hit], t0 + 3 * HOUR);
+        assert_eq!((lifted.limited_until, lifted.week_limit, lifted.week_resets_at), (None, None, None));
     }
 
     #[test]

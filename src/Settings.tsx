@@ -385,14 +385,14 @@ export default function Settings() {
                 on={draft.wakeWord}
                 onChange={(v) => set("wakeWord", v)}
                 label="Listen for “Hey Ledge”"
-                hint="Say “Hey Ledge, what's the weather?” or “Hey Ledge, open WhatsApp”. Recognised on this PC by Windows; nothing is sent anywhere. Keeps the microphone on while enabled."
+                hint="Say “Hey Ledge, what's the weather?” or “Hey Ledge, open WhatsApp”. Recognised on this PC by Ledge itself; your voice is never sent or saved unless voice match learns from it. Keeps the microphone on while enabled."
               />
               <div className="row">
                 <span>
                   Voice match{samples[0] >= 3 ? ` · ${samples[0]} samples of your voice` : " · off"}
                   <small>
                     {samples[0] >= 3
-                      ? "Ledge recognises your own “Hey Ledge” and keeps learning: when Windows clearly hears you but the match misses, it saves that as a new sample."
+                      ? "Ledge recognises your own “Hey Ledge” and keeps learning: when it clearly hears you but the match misses, it saves that clip here as a new sample."
                       : "Put 3 or more short WAV clips (16 kHz) of you saying “Hey Ledge” in this folder."}
                   </small>
                 </span>
@@ -405,7 +405,8 @@ export default function Settings() {
             <p className="hint">
               Or press <code>{voiceKey || "the mic on the dock"}</code> (or the mic on the dock) and just ask. Questions: “what time is it”, “what's the weather”,
               “how much battery”, “what's playing”, “what's next on my calendar”, “Claude usage”, “set a timer for ten minutes”. Commands: “open Chrome”, “close WhatsApp”, “close this window”, “pause”,
-              “next song”, “volume forty”, “do not disturb on”, “Wi-Fi off”, “lock the computer”, “take a screenshot”.
+              “next song”, “volume forty”, “do not disturb on”, “Wi-Fi off”, “lock the computer”, “take a screenshot”. Say it your own way, or two things at once: “pause and turn it down a bit”. “Search for…”, “ask
+              Claude…” and “play…” open the browser, Claude or Spotify with your words.
             </p>
             <p className="hint">
               Ledge always puts the taskbar back when it quits. If it ever doesn't, run <code>ledge --restore-taskbar</code> or restart Windows Explorer.

@@ -73,22 +73,24 @@ export function buildGroups(pins: Pin[], wins: WinInfo[]): Group[] {
   return [...pinned, ...running.values()];
 }
 
+/** WhatsApp's own app: its widget stands in for its icon. */
+export const isWhatsApp = (a: { aumid: string; exe: string }) => /whatsapp/i.test(a.aumid) || /\\whatsapp[^\\]*\.exe$/i.test(a.exe);
+
 /** Shared across buttons: once a preview is up, moving to another app switches at once. */
 let previewUp = false;
 
-function AppButton({ g, cfg, saveCfg }: { g: Group; cfg: Config; saveCfg: (c: Config) => Promise<void> }) {
-  const src = useIcon(g.icon, g.iconFallback);
-  const ref = useRef<HTMLButtonElement>(null);
+/** Shows an app's open windows while the pointer rests on its icon. */
+export function usePreview(ref: React.RefObject<HTMLElement | null>, windows: WinInfo[], icon: string | null | undefined) {
   const timer = useRef(0);
   const showPreview = () => {
     const r = ref.current?.getBoundingClientRect();
-    if (!r || !g.windows.length) return;
+    if (!r || !windows.length) return;
     previewUp = true;
-    invoke("preview_show", { windows: g.windows.map((w) => [w.hwnd, w.title]), anchorX: r.left + r.width / 2, icon: src });
+    invoke("preview_show", { windows: windows.map((w) => [w.hwnd, w.title]), anchorX: r.left + r.width / 2, icon });
   };
   const onEnter = () => {
     clearTimeout(timer.current);
-    if (!g.windows.length) return;
+    if (!windows.length) return;
     if (previewUp) showPreview();
     else timer.current = window.setTimeout(showPreview, 380);
   };
@@ -105,6 +107,13 @@ function AppButton({ g, cfg, saveCfg }: { g: Group; cfg: Config; saveCfg: (c: Co
     previewUp = false;
     invoke("preview_hide", { soon: false });
   };
+  return { onEnter, onLeave, hideNow, onPress: () => clearTimeout(timer.current) };
+}
+
+function AppButton({ g, cfg, saveCfg }: { g: Group; cfg: Config; saveCfg: (c: Config) => Promise<void> }) {
+  const src = useIcon(g.icon, g.iconFallback);
+  const ref = useRef<HTMLButtonElement>(null);
+  const { onEnter, onLeave, hideNow, onPress } = usePreview(ref, g.windows, src);
   const running = g.windows.length > 0;
   const active = g.windows.some((w) => w.active && !w.minimized);
   const title = running ? g.windows.map((w) => w.title).join("\n") : g.name;
@@ -163,7 +172,7 @@ function AppButton({ g, cfg, saveCfg }: { g: Group; cfg: Config; saveCfg: (c: Co
       title={running ? undefined : title}
       onMouseEnter={onEnter}
       onMouseLeave={onLeave}
-      onPointerDown={() => clearTimeout(timer.current)}
+      onPointerDown={onPress}
       onClick={onClick}
       onAuxClick={(e) => e.button === 1 && call.launch(g.launchPath)}
       onContextMenu={onMenu}
@@ -177,8 +186,8 @@ function AppButton({ g, cfg, saveCfg }: { g: Group; cfg: Config; saveCfg: (c: Co
   );
 }
 
-export function Apps({ windows, cfg, saveCfg }: { windows: WinInfo[]; cfg: Config; saveCfg: (c: Config) => Promise<void> }) {
-  const groups = useMemo(() => buildGroups(cfg.pins ?? [], windows), [cfg.pins, windows]);
+export function Apps({ windows, cfg, saveCfg, noWhatsApp }: { windows: WinInfo[]; cfg: Config; saveCfg: (c: Config) => Promise<void>; noWhatsApp: boolean }) {
+  const groups = useMemo(() => buildGroups(cfg.pins ?? [], windows).filter((g) => !(noWhatsApp && isWhatsApp(g))), [cfg.pins, windows, noWhatsApp]);
   // Win + 1…9 opens these, in this order (keys.rs).
   const keys = JSON.stringify(groups.slice(0, 9).map((g) => ({ hwnds: g.windows.map((w) => w.hwnd), launch: g.launchPath })));
   useEffect(() => {
@@ -194,7 +203,9 @@ export function Apps({ windows, cfg, saveCfg }: { windows: WinInfo[]; cfg: Confi
         ids={pinned.map((g) => g.id)}
         onCommit={(order) => {
           const pins = order.map((id) => byId.get(id)?.pin).filter((p): p is Pin => !!p);
-          saveCfg({ ...cfg, pins });
+          // A pinned WhatsApp that its widget stands in for stays pinned.
+          const away = (cfg.pins ?? []).filter((p) => !pins.includes(p));
+          saveCfg({ ...cfg, pins: [...pins, ...away] });
         }}
         render={(id) => {
           const g = byId.get(id);

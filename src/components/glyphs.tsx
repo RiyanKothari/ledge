@@ -3,7 +3,7 @@
 
 import { useIcon } from "../ipc";
 
-const WHATSAPP_APP = "shell:AppsFolder\\5319275A.WhatsAppDesktop_cv1g1gvanyjgm!App";
+export const WHATSAPP_APP = "shell:AppsFolder\\5319275A.WhatsAppDesktop_cv1g1gvanyjgm!App";
 
 type P = { size?: number; className?: string };
 

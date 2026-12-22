@@ -172,6 +172,8 @@ export type ClaudeUsage = {
   calibratedAt: number | null;
   limitedUntil: number | null;
   limitedKind: string | null;
+  weekResetsAt: number | null;
+  weekWindowTokens: number | null;
 };
 
 export type AiUsage = {
@@ -248,7 +250,16 @@ export type Notif = {
 export type NotifCenter = {
   available: boolean;
   items: Notif[];
-  whatsapp: { count: number; sender: string; text: string; at: number; image: string | null; open: string };
+  whatsapp: {
+    count: number;
+    sender: string;
+    text: string;
+    at: number;
+    image: string | null;
+    open: string;
+    /** Unread chats, newest first. */
+    chats: { sender: string; text: string; at: number; image: string | null; count: number }[];
+  };
 };
 
 export type Fund = { id: string; name: string; value: number; dayPnl: number; dayReturn: number; positions: number };
@@ -489,6 +500,8 @@ export const call = {
   flyoutResize: (height: number) => invoke("flyout_resize", { height }),
   toast: (show: boolean, height?: number) => invoke("toast_show", { show, height: height ?? null }),
   dismiss: (id: number | null) => invoke("notif_dismiss", { id }),
+  /** The app if it's installed (its window, if it's open), else its website. */
+  openKnown: (name: "Claude" | "Spotify") => invoke("open_known", { name }),
   openNotif: (aumid: string, whatsapp = false) => invoke("notif_open", { aumid, whatsapp }),
   apps: () => invoke<AppEntry[]>("apps_list"),
   hold: (on: boolean) => invoke("dock_hold", { on }),

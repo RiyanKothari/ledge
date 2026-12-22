@@ -71,15 +71,10 @@ function Link({
 }) {
   return (
     <div className={`cx-link ${on ? "on" : ""} ${disabled ? "disabled" : ""}`}>
-      <div className="cx-link-top">
-        <button className={`cx-orb ${busy ? "busy" : ""}`} onClick={onToggle} disabled={disabled} aria-pressed={on} aria-label={`${name}: ${on ? "on" : "off"}`}>
-          {icon}
-        </button>
-        <button className="cx-more" onClick={onMore} aria-label={`${name} list`}>
-          <ChevronRight size={15} />
-        </button>
-      </div>
-      <button className="cx-link-text" onClick={onMore} title={title}>
+      <button className={`cx-orb ${busy ? "busy" : ""}`} onClick={onToggle} disabled={disabled} aria-pressed={on} aria-label={`${name}: ${on ? "on" : "off"}`}>
+        {icon}
+      </button>
+      <button className="cx-link-text" onClick={onMore} title={title} aria-label={`${name} list: ${title}, ${sub}`}>
         <b>{title}</b>
         <small>{sub}</small>
       </button>
@@ -151,8 +146,8 @@ function Playing() {
   );
 }
 
-/** The volume, drawn as liquid in a tube. */
-export function VolumeTube({ label }: { label: React.ReactNode }) {
+/** The volume; its icon mutes. */
+export function VolumeTube({ label, tall }: { label?: React.ReactNode; tall?: boolean }) {
   const vol = useVolume();
   return (
     <Tube
@@ -160,9 +155,10 @@ export function VolumeTube({ label }: { label: React.ReactNode }) {
       value={(vol?.level ?? 0) * 100}
       quiet={vol?.muted}
       disabled={!vol}
+      tall={tall}
       icon={
         <button className="cx-mute" onClick={() => call.volume(null, true)} aria-label={vol?.muted ? "Unmute" : "Mute"} title={vol?.muted ? "Unmute" : "Mute"}>
-          <Speaker size={18} level={vol?.level ?? 0} muted={!!vol?.muted} />
+          <Speaker size={tall ? 22 : 18} level={vol?.level ?? 0} muted={!!vol?.muted} />
         </button>
       }
       label={label}
@@ -184,6 +180,7 @@ function MainView({ c, s, go }: { c: Controls; s: SystemStats | null; go: (v: Vi
 
   return (
     <div className="cx">
+      <div className="cx-top">
       <div className="cx-links">
         <Link
           name="Wi-Fi"
@@ -208,25 +205,24 @@ function MainView({ c, s, go }: { c: Controls; s: SystemStats | null; go: (v: Vi
           onMore={() => go("bt")}
         />
       </div>
+        <Tube
+          tall
+          name="Brightness"
+          value={bright ?? 0}
+          disabled={bright == null}
+          icon={<SunIcon size={22} />}
+          onChange={sendBrightness}
+        />
+        <VolumeTube tall />
+      </div>
 
       {error && <div className="cc-error">{error}</div>}
 
-      <Tube
-        name="Brightness"
-        value={bright ?? 0}
-        disabled={bright == null}
-        icon={<SunIcon size={18} />}
-        label="Brightness"
-        end={bright == null ? "External display" : undefined}
-        onChange={sendBrightness}
-      />
-      <VolumeTube
-        label={
-          <button className="cx-out" onClick={() => go("outputs")} title="Choose where sound plays">
-            {out ? shortOutput(out.name) : "Volume"} <ChevronRight size={11} />
-          </button>
-        }
-      />
+      <button className="cx-card cx-route" onClick={() => go("outputs")} title="Choose where sound plays">
+        <Speaker size={17} level={1} muted={false} />
+        <b>{out ? shortOutput(out.name) : "No sound output"}</b>
+        <ChevronRight size={13} />
+      </button>
 
       <Playing />
 
@@ -472,6 +468,9 @@ function OutputsView({ c, back }: { c: Controls; back: () => void }) {
         ))}
       </ul>
       <VolumeTube label="Volume" />
+      <button className="link center" onClick={() => call.openKnown("Spotify").then(() => call.flyoutClose())}>
+        Open Spotify
+      </button>
     </div>
   );
 }

@@ -1,7 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { Menu } from "@tauri-apps/api/menu";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import { Apps } from "./components/Apps";
+import { Apps, isWhatsApp } from "./components/Apps";
 import { Drop } from "./components/Drop";
 import {
   BatteryRing,
@@ -93,7 +93,7 @@ async function barMenu(e: React.MouseEvent, cfg: Config | null, saveCfg: (c: Con
 }
 
 /** Right-click on a widget: hide it or move it, plus the dock's own menu. */
-async function widgetMenu(e: React.MouseEvent, id: DockItem, order: DockItem[], cfg: Config, saveCfg: (c: Config) => Promise<void>) {
+async function widgetMenu(e: React.MouseEvent, id: DockItem, order: DockItem[], cfg: Config, saveCfg: (c: Config) => Promise<void>, windows: WinInfo[]) {
   e.preventDefault();
   e.stopPropagation();
   const key = WIDGET_OF[id];
@@ -106,7 +106,13 @@ async function widgetMenu(e: React.MouseEvent, id: DockItem, order: DockItem[], 
   };
   const items: NonNullable<MenuItems> = [];
   const el = e.currentTarget.firstElementChild ?? e.currentTarget;
-  if (id === "whatsapp") items.push({ id: "wa-list", text: "Recent messages", action: () => openFlyout("whatsapp", el, 360, 420) }, { item: "Separator" });
+  if (id === "whatsapp") {
+    items.push({ id: "wa-list", text: "Recent messages", action: () => openFlyout("whatsapp", el, 360, 420) });
+    if (windows.length) items.push({ id: "wa-close", text: "Close WhatsApp", action: () => windows.forEach((w) => call.close(w.hwnd)) });
+    items.push({ item: "Separator" });
+  }
+  if (id === "claude") items.push({ id: "cl-open", text: "Open Claude", action: () => call.openKnown("Claude") }, { item: "Separator" });
+  if (id === "media") items.push({ id: "sp-open", text: "Open Spotify", action: () => call.openKnown("Spotify") }, { item: "Separator" });
   if (key) items.push({ id: "hide", text: `Hide ${DOCK_LABELS[id]}`, action: () => saveCfg({ ...cfg, widgets: { ...cfg.widgets, [key]: false } }) });
   if (i > 0) items.push({ id: "left", text: "Move left", action: () => move(i - 1) });
   if (i < order.length - 1) items.push({ id: "right", text: "Move right", action: () => move(i + 1) });
@@ -224,7 +230,7 @@ export default function Dock() {
     const el = widget(id);
     if (!el || id === "apps") return el;
     return (
-      <span style={{ display: "contents" }} onContextMenu={(e) => widgetMenu(e, id as DockItem, order, cfg, saveCfg)}>
+      <span style={{ display: "contents" }} onContextMenu={(e) => widgetMenu(e, id as DockItem, order, cfg, saveCfg, id === "whatsapp" ? windows.filter(isWhatsApp) : [])}>
         {el}
       </span>
     );
@@ -257,7 +263,7 @@ export default function Dock() {
                 <path d="M5.5 11a6.5 6.5 0 0 0 13 0M12 17.5V21" />
               </svg>
             </button>
-            <Apps windows={windows} cfg={cfg} saveCfg={saveCfg} />
+            <Apps windows={windows} cfg={cfg} saveCfg={saveCfg} noWhatsApp={on.whatsapp && !gone.has("whatsapp") && !!notifs?.available} />
           </div>
         );
       case "media":
@@ -265,7 +271,7 @@ export default function Dock() {
       case "event":
         return <NextEventCard cal={calendar} h24={cfg.clock24} />;
       case "whatsapp":
-        return <WhatsAppCard n={notifs} />;
+        return <WhatsAppCard n={notifs} windows={windows.filter(isWhatsApp)} />;
       case "phone":
         return <PhoneCard phone={phone} c={controls} n={notifs} />;
       case "portfolio":

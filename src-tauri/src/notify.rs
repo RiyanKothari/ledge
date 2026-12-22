@@ -41,8 +41,20 @@ pub struct WhatsApp {
     pub text: String,
     pub at: i64,
     pub image: Option<String>,
+    /// The unread chats, newest first.
+    pub chats: Vec<Chat>,
     /// AUMID to open: WhatsApp Desktop when that's where they came from, else Phone Link.
     pub open: String,
+}
+
+#[derive(Serialize, Clone, PartialEq, Debug, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct Chat {
+    pub sender: String,
+    pub text: String,
+    pub at: i64,
+    pub image: Option<String>,
+    pub count: usize,
 }
 
 #[derive(Serialize, Clone, PartialEq, Debug, Default)]
@@ -58,6 +70,8 @@ const PHONE_LINK: &str = "Microsoft.YourPhone_8wekyb3d8bbwe!App";
 
 static DISMISSED: LazyLock<Mutex<HashSet<i64>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
 static CLEARED_BELOW: Mutex<i64> = Mutex::new(0);
+/// WhatsApp messages up to here were on screen in WhatsApp itself.
+static WA_SEEN: AtomicI64 = AtomicI64::new(0);
 static NEWEST: AtomicI64 = AtomicI64::new(0);
 
 fn db_path() -> Option<PathBuf> {
@@ -228,10 +242,20 @@ fn summarize(all: &[Notif]) -> Center {
     let dismissed = DISMISSED.lock().map(|d| d.clone()).unwrap_or_default();
     let below = *CLEARED_BELOW.lock().unwrap_or_else(|e| e.into_inner());
     let items: Vec<Notif> = all.iter().filter(|n| n.order > below && !dismissed.contains(&n.id)).take(40).cloned().collect();
-    let wa: Vec<&Notif> = all.iter().filter(|n| n.whatsapp).collect();
+    let seen = WA_SEEN.load(Ordering::SeqCst);
+    let wa: Vec<&Notif> = all.iter().filter(|n| n.whatsapp && n.order > seen).collect();
+    let mut chats: Vec<Chat> = Vec::new();
+    for n in &wa {
+        match chats.iter_mut().find(|c| c.sender == n.title) {
+            Some(c) => c.count += 1,
+            None => chats.push(Chat { sender: n.title.clone(), text: n.body.lines().next().unwrap_or_default().to_string(), at: n.at, image: n.image.clone(), count: 1 }),
+        }
+    }
+    chats.truncate(6);
     let whatsapp = match wa.first() {
         Some(last) => WhatsApp {
             count: wa.len(),
+            chats,
             sender: last.title.clone(),
             text: last.body.lines().next().unwrap_or_default().to_string(),
             at: last.at,
@@ -277,13 +301,36 @@ pub fn open_target(aumid: &str) -> String {
     }
 }
 
+/// Is WhatsApp the window you're looking at?
+fn whatsapp_in_front() -> bool {
+    hub::last("windows").and_then(|w| {
+        w.as_array().map(|l| l.iter().any(|w| w["active"] == true && w["minimized"] != true && w["aumid"].as_str().is_some_and(|a| a.eq_ignore_ascii_case(WHATSAPP_APP))))
+    }) == Some(true)
+}
+
 pub fn spawn(app: AppHandle) {
     std::thread::Builder::new()
         .name("ledge-notify".into())
         .spawn(move || {
             let mut conn: Option<Connection> = None;
             let mut last_order: Option<i64> = None;
+            // SQLite's own counter of changes by others: asking costs next to
+            // nothing, so a new message shows within a fraction of a second.
+            let mut version: Option<i64> = None;
+            let mut tick = 0u32;
             loop {
+                std::thread::sleep(Duration::from_millis(if tick == 0 { 0 } else { 150 }));
+                tick = tick.wrapping_add(1).max(1);
+                let v = conn.as_ref().and_then(|c| c.query_row("PRAGMA data_version", [], |r| r.get::<_, i64>(0)).ok());
+                let mut fresh = v.is_none() || v != version;
+                version = v;
+                if tick % 5 == 0 && whatsapp_in_front() {
+                    fresh |= WA_SEEN.swap(NEWEST.load(Ordering::SeqCst), Ordering::SeqCst) != NEWEST.load(Ordering::SeqCst);
+                }
+                // Now and then anyway: dismissals, and a database that was replaced.
+                if !fresh && tick % 7 != 0 {
+                    continue;
+                }
                 if conn.is_none() {
                     conn = db_path().and_then(|p| {
                         Connection::open_with_flags(p, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX).ok()
@@ -311,9 +358,11 @@ pub fn spawn(app: AppHandle) {
                         hub::publish(&app, "notifications", &summarize(&all));
                     }
                     Some(Err(_)) => conn = None, // reopen next time (DB rotated or locked)
-                    None => hub::publish(&app, "notifications", &Center::default()),
+                    None => {
+                        hub::publish(&app, "notifications", &Center::default());
+                        std::thread::sleep(Duration::from_millis(1000));
+                    }
                 }
-                std::thread::sleep(Duration::from_millis(1000));
             }
         })
         .expect("spawn notification watcher");

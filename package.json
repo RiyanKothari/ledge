@@ -1,7 +1,7 @@
 {
   "name": "ledge",
   "private": true,
-  "version": "0.10.0",
+  "version": "0.11.0",
   "type": "module",
   "description": "A smart dock that replaces the Windows 11 taskbar, with live widgets",
   "scripts": {
@@ -10,6 +10,7 @@
     "tauri": "tauri",
     "desktop": "tauri dev",
     "desktop:build": "tauri build",
+    "voice:fetch": "node tools/fetch-voice.mjs",
     "test:rust": "cd src-tauri && cargo test --lib",
     "verify": "tsc -b && npm run test:rust && vite build"
   },

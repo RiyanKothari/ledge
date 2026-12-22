@@ -145,8 +145,7 @@ export default function Welcome() {
           <>
             <h1>Talk to Ledge</h1>
             <p className="w-lead">
-              Press <kbd>{voiceKey || "the mic"}</kbd> or the mic on the dock and say a command. Recognised by Windows on this PC — nothing is
-              sent anywhere.
+              Press <kbd>{voiceKey || "the mic"}</kbd> or the mic on the dock and say a command. Recognised on this PC — your voice is never sent anywhere.
             </p>
             <div className="w-cards small">
               {["“Open WhatsApp”", "“Pause” · “Next song”", "“Volume 40”", "“Do not disturb on”", "“Show my calendar”", "“Wi-Fi off”"].map((t) => (

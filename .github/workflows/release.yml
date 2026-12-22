@@ -33,6 +33,8 @@ jobs:
         with:
           node-version: 24
       - run: npm ci
+      - name: Voice engine and models (pinned by hash)
+        run: npm run voice:fetch
       - name: Type-check, Rust tests, UI build
         run: npm run verify
 
@@ -62,6 +64,8 @@ jobs:
           if ("v$v" -ne $env:GITHUB_REF_NAME) { throw "Tag $env:GITHUB_REF_NAME, but tauri.conf.json says $v" }
 
       - run: npm ci
+      - name: Voice engine and models (pinned by hash)
+        run: npm run voice:fetch
       - name: Build ledge.exe
         run: npx tauri build --ci --no-bundle -- --locked
 

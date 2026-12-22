@@ -1,54 +1,24 @@
 //! Voice: say "Hey Ledge, what's the weather?" (or press the hotkey / the dock's
-//! mic and just ask). Ledge answers questions out loud — time, date, weather,
-//! battery, what's playing, your next event, Claude usage, timers — and runs
+//! mic and just ask). Ledge answers questions out loud (time, date, weather,
+//! battery, what's playing, your next event, Claude usage, timers) and runs
 //! commands: "open WhatsApp", "pause", "volume forty", "Wi-Fi off"...
 //!
-//! Recognition is Windows' own speech engine, on this PC, matching a small
-//! grammar (wake word + commands + "open <app>") in the language that fits your
-//! region (Indian English here, if installed). Nothing is sent anywhere.
-//! Every result is written to `%APPDATA%\Ledge\voice.log` for troubleshooting.
+//! ear.rs hears, speech.rs writes it down, intent.rs works out what you meant;
+//! this file does it and shows the card. All of it runs on this PC. What was
+//! heard is written to `%APPDATA%\Ledge\voice.log` for troubleshooting.
 
+use crate::ear::{self, Event};
+use crate::intent::{Action, Phrasebook, risky};
 use crate::{appbar, claude_web, config, controls, hub, shell, system, winwatch};
 use chrono::{Datelike, Local, TimeZone};
 use serde::Serialize;
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
 use std::io::Write as _;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager};
-use windows::Media::SpeechRecognition::{
-    SpeechRecognitionConfidence, SpeechRecognitionGrammarFileConstraint, SpeechRecognitionListConstraint,
-    SpeechRecognitionResultStatus, SpeechRecognizer,
-};
 use windows::core::HSTRING;
-
-static BUSY: AtomicBool = AtomicBool::new(false);
-
-#[derive(Clone, Debug, PartialEq)]
-pub enum Action {
-    Open(String, String), // (app name, AppsFolder id)
-    Close(String, String),
-    CloseActive,
-    Media(&'static str),
-    Volume(Option<f32>, bool),
-    VolumeStep(f32),
-    Dnd(bool),
-    Radio(&'static str, bool),
-    Brightness(u8),
-    Shell(&'static str),
-    Panel(&'static str),
-    Settings,
-    /// A question Ledge answers: "time", "date", "weather", "battery", "playing",
-    /// "calendar", "claude", "timer", "help", "thanks", "name".
-    Ask(&'static str),
-    Timer(u32),
-    CancelTimer,
-    Lock,
-    Screenshot,
-    Cancel,
-}
 
 #[derive(Serialize, Clone, Default)]
 #[serde(rename_all = "camelCase")]
@@ -93,247 +63,6 @@ fn publish(app: &AppHandle, state: &str, heard: &str, r: &Reply) {
 }
 
 // ---------- words ----------
-
-/// 0-100 in words ("forty five"). Larger numbers stay as digits.
-pub fn num_words(n: u32) -> String {
-    const ONES: [&str; 20] = [
-        "zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve", "thirteen", "fourteen",
-        "fifteen", "sixteen", "seventeen", "eighteen", "nineteen",
-    ];
-    const TENS: [&str; 10] = ["", "", "twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety"];
-    match n {
-        0..=19 => ONES[n as usize].into(),
-        100 => "one hundred".into(),
-        20..=99 if n % 10 == 0 => TENS[(n / 10) as usize].into(),
-        20..=99 => format!("{} {}", TENS[(n / 10) as usize], ONES[(n % 10) as usize]),
-        _ => n.to_string(),
-    }
-}
-
-/// One spelling for every way the engine might write a phrase: lower case, no
-/// punctuation or apostrophes, numbers as words ("Wi-Fi 40" -> "wi fi forty").
-pub fn canon(s: &str) -> String {
-    s.to_lowercase()
-        .replace(['\'', '’'], "")
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|w| !w.is_empty())
-        .map(|w| w.parse::<u32>().map(num_words).unwrap_or_else(|_| w.to_string()))
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
-/// Spoken name for an app: "WhatsApp", "Google Chrome" -> also "Chrome".
-fn spoken(name: &str) -> Vec<String> {
-    let clean = canon(name);
-    let mut out = vec![clean.clone()];
-    for prefix in ["google ", "microsoft ", "windows "] {
-        if let Some(rest) = clean.strip_prefix(prefix) {
-            if rest.len() > 2 {
-                out.push(rest.to_string());
-            }
-        }
-    }
-    out.retain(|s| !s.is_empty() && s.len() <= 40);
-    out
-}
-
-const VERBS: [&str; 4] = ["open", "launch", "start", "switch to"];
-const CLOSE_VERBS: [&str; 3] = ["close", "quit", "exit"];
-/// Wake phrases. The first five are the real thing; the rest are what "Hey
-/// Ledge" often sounds like to the engine, so they only count when it's sure.
-const WAKE: [&str; 9] = ["hey ledge", "hi ledge", "hello ledge", "ok ledge", "okay ledge", "hey ledger", "hey lege", "hey ledges", "hey lodge"];
-const STRONG_WAKES: usize = 5;
-
-/// Ledge's own commands and questions (not "open <app>").
-pub fn commands() -> Vec<(String, Action)> {
-    let mut v: Vec<(String, Action)> = Vec::new();
-    let mut add = |ps: &[&str], a: Action| {
-        for p in ps {
-            v.push((p.to_string(), a.clone()));
-        }
-    };
-    // Questions
-    add(&["what time is it", "what's the time", "what is the time", "tell me the time", "time", "the time"], Action::Ask("time"));
-    add(
-        &["what's the date", "what is the date", "what day is it", "what's today's date", "what is today", "today's date", "date"],
-        Action::Ask("date"),
-    );
-    add(
-        &[
-            "what's the weather",
-            "what is the weather",
-            "what's the weather like",
-            "what's the weather today",
-            "how's the weather",
-            "how is the weather",
-            "weather",
-            "what's the temperature",
-            "temperature",
-            "how hot is it",
-            "how cold is it",
-            "is it going to rain",
-        ],
-        Action::Ask("weather"),
-    );
-    add(
-        &["battery", "battery level", "how much battery", "how much battery is left", "what's my battery", "what's the battery"],
-        Action::Ask("battery"),
-    );
-    add(
-        &["what's playing", "what is playing", "what song is this", "what's this song", "who sings this", "what am i listening to"],
-        Action::Ask("playing"),
-    );
-    add(
-        &[
-            "what's next",
-            "what's on my calendar",
-            "what's my next meeting",
-            "next meeting",
-            "next event",
-            "do i have any meetings",
-            "do i have any meetings today",
-            "what's on today",
-            "what's my schedule",
-        ],
-        Action::Ask("calendar"),
-    );
-    add(
-        &["claude usage", "what's my claude usage", "how much claude is left", "how much claude do i have left", "claude limits"],
-        Action::Ask("claude"),
-    );
-    add(&["how much time is left", "how long is left on the timer", "timer"], Action::Ask("timer"));
-    add(&["help", "what can you do", "what can i say"], Action::Ask("help"));
-    add(&["thank you", "thanks"], Action::Ask("thanks"));
-    add(&["who are you", "what's your name"], Action::Ask("name"));
-    // Timers
-    for m in [1u32, 2, 3, 4, 5, 10, 15, 20, 25, 30, 40, 45] {
-        let unit = if m == 1 { "minute" } else { "minutes" };
-        let n = num_words(m);
-        add(&[&format!("set a timer for {n} {unit}"), &format!("timer for {n} {unit}"), &format!("{n} minute timer")], Action::Timer(m * 60));
-    }
-    for s in [10u32, 15, 20, 30, 45] {
-        let n = num_words(s);
-        add(&[&format!("set a timer for {n} seconds"), &format!("timer for {n} seconds")], Action::Timer(s));
-    }
-    add(&["set a timer for half an hour", "timer for half an hour"], Action::Timer(1800));
-    add(&["set a timer for an hour", "set a timer for one hour", "timer for an hour", "one hour timer"], Action::Timer(3600));
-    add(&["cancel the timer", "stop the timer", "cancel timer"], Action::CancelTimer);
-    // Music
-    for (p, a) in [
-        ("pause", "toggle"),
-        ("play", "toggle"),
-        ("pause music", "toggle"),
-        ("play music", "toggle"),
-        ("resume", "toggle"),
-        ("next", "next"),
-        ("next song", "next"),
-        ("skip", "next"),
-        ("skip song", "next"),
-        ("previous", "previous"),
-        ("previous song", "previous"),
-        ("go back", "previous"),
-        ("shuffle", "shuffle"),
-        ("repeat", "repeat"),
-    ] {
-        add(&[p], Action::Media(a));
-    }
-    // Sound, screen, radios
-    add(&["mute", "unmute"], Action::Volume(None, true));
-    add(&["volume up", "louder", "turn it up"], Action::VolumeStep(0.1));
-    add(&["volume down", "quieter", "turn it down"], Action::VolumeStep(-0.1));
-    for n in (0..=100).step_by(10) {
-        let w = num_words(n);
-        add(&[&format!("volume {w}"), &format!("set volume to {w}"), &format!("set the volume to {w}")], Action::Volume(Some(n as f32 / 100.0), false));
-        add(&[&format!("brightness {w}"), &format!("set brightness to {w}")], Action::Brightness(n as u8));
-    }
-    add(&["do not disturb on", "turn on do not disturb", "focus on"], Action::Dnd(true));
-    add(&["do not disturb off", "turn off do not disturb", "focus off"], Action::Dnd(false));
-    for (radio, word) in [("wifi", "wifi"), ("wifi", "wi fi"), ("bluetooth", "bluetooth")] {
-        add(&[&format!("{word} on"), &format!("turn on {word}")], Action::Radio(radio, true));
-        add(&[&format!("{word} off"), &format!("turn off {word}")], Action::Radio(radio, false));
-    }
-    // Windows and Ledge
-    add(&["close this window", "close this", "close the window", "close this app", "close it"], Action::CloseActive);
-    add(&["show desktop", "show the desktop"], Action::Shell("desktop"));
-    add(&["task manager", "open task manager"], Action::Shell("taskManager"));
-    add(&["lock", "lock the computer", "lock my pc", "lock the pc", "lock screen"], Action::Lock);
-    add(&["take a screenshot", "screenshot"], Action::Screenshot);
-    add(&["search"], Action::Panel("launcher"));
-    add(&["show my calendar", "open calendar", "show calendar"], Action::Panel("calendar"));
-    add(&["show claude usage"], Action::Panel("claude"));
-    add(&["show notifications"], Action::Panel("center"));
-    add(&["control center"], Action::Panel("control"));
-    add(&["open ledge settings"], Action::Settings);
-    add(&["cancel", "stop", "never mind", "nothing"], Action::Cancel);
-    // One spelling per phrase; the first meaning wins.
-    let mut seen = HashSet::new();
-    v.retain(|(p, _)| seen.insert(canon(p)));
-    v
-}
-
-/// Every phrase Ledge understands (commands, then "open <app>"), keyed by `canon`.
-pub fn phrases(apps: &[shell::AppEntry]) -> Vec<(String, Action)> {
-    let mut v = commands();
-    // Commands win over an app with the same spoken name ("open calendar").
-    let mut seen: HashSet<String> = v.iter().map(|(p, _)| canon(p)).collect();
-    for a in apps {
-        for name in spoken(&a.name) {
-            for verb in VERBS {
-                let p = format!("{verb} {name}");
-                if seen.insert(canon(&p)) {
-                    v.push((p, Action::Open(a.name.clone(), a.id.clone())));
-                }
-            }
-            for verb in CLOSE_VERBS {
-                let p = format!("{verb} {name}");
-                if seen.insert(canon(&p)) {
-                    v.push((p, Action::Close(a.name.clone(), a.id.clone())));
-                }
-            }
-        }
-    }
-    v
-}
-
-fn xml_escape(s: &str) -> String {
-    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
-}
-
-/// An SRGS grammar: [wake word] then a command, or a command on its own. Much
-/// smaller than listing every combination, so recognition is faster and surer.
-pub fn grammar(lang: &str, apps: &[shell::AppEntry]) -> String {
-    let item = |p: &str| format!("<item>{}</item>", xml_escape(p));
-    let wake: String = WAKE.iter().map(|w| item(w)).collect();
-    let mut cmds: Vec<String> = commands().iter().map(|(p, _)| item(p)).collect();
-    let mut names: Vec<String> = apps.iter().flat_map(|a| spoken(&a.name)).collect();
-    names.sort();
-    names.dedup();
-    let app_rule = if names.is_empty() {
-        String::new()
-    } else {
-        cmds.push(r##"<item><ruleref uri="#verb"/><ruleref uri="#app"/></item>"##.into());
-        cmds.push(r##"<item><ruleref uri="#close"/><ruleref uri="#app"/></item>"##.into());
-        format!(
-            r#"<rule id="verb"><one-of>{}</one-of></rule><rule id="close"><one-of>{}</one-of></rule><rule id="app"><one-of>{}</one-of></rule>"#,
-            VERBS.iter().map(|v| item(v)).collect::<String>(),
-            CLOSE_VERBS.iter().map(|v| item(v)).collect::<String>(),
-            names.iter().map(|n| item(n)).collect::<String>()
-        )
-    };
-    format!(
-        r##"<?xml version="1.0" encoding="UTF-8"?>
-<grammar version="1.0" xml:lang="{lang}" root="top" xmlns="http://www.w3.org/2001/06/grammar">
-<rule id="top" scope="public"><one-of>
-<item><ruleref uri="#wake"/><item repeat="0-1"><ruleref uri="#cmd"/></item></item>
-<item><ruleref uri="#cmd"/></item>
-</one-of></rule>
-<rule id="wake"><one-of>{wake}</one-of></rule>
-<rule id="cmd"><one-of>{}</one-of></rule>
-{app_rule}
-</grammar>"##,
-        cmds.join("")
-    )
-}
 
 // ---------- answers ----------
 
@@ -598,9 +327,21 @@ fn run(app: &AppHandle, action: &Action) -> Reply {
             None => reply("No window to close", "help"),
         },
         Action::Media(a) => {
-            crate::media::control(a, None);
+            // "Pause" never starts the music, and "play" never stops it.
+            let playing = hub::last("media").and_then(|m| m["playing"].as_bool()).unwrap_or(false);
+            match *a {
+                "play" | "pause" if playing == (*a == "play") => {}
+                "play" | "pause" => {
+                    crate::media::control("toggle", None);
+                }
+                other => {
+                    crate::media::control(other, None);
+                }
+            }
             reply(
                 match *a {
+                    "play" => "Playing",
+                    "pause" => "Paused",
                     "next" => "Next song",
                     "previous" => "Previous song",
                     "shuffle" => "Shuffle",
@@ -610,18 +351,15 @@ fn run(app: &AppHandle, action: &Action) -> Reply {
                 "music",
             )
         }
-        Action::Volume(level, mute) => {
-            let was_muted = system::volume().is_some_and(|v| v.muted);
-            if let Some(l) = level {
-                crate::levels::set_volume(*l);
-            }
-            if *mute {
+        Action::Volume(l) => {
+            crate::levels::set_volume(*l);
+            reply(format!("Volume {}", (l * 100.0).round()), "check")
+        }
+        Action::Mute(on) => {
+            if system::volume().is_some_and(|v| v.muted) != *on {
                 crate::levels::toggle_mute();
             }
-            match level {
-                Some(l) => reply(format!("Volume {}", (l * 100.0).round()), "check"),
-                None => reply(if *mute && !was_muted { "Muted" } else { "Sound on" }, "check"),
-            }
+            reply(if *on { "Muted" } else { "Sound on" }, "check")
         }
         Action::VolumeStep(d) => {
             let now = system::volume().map(|v| v.level).unwrap_or(0.5);
@@ -643,6 +381,18 @@ fn run(app: &AppHandle, action: &Action) -> Reply {
             Ok(()) => reply(format!("Brightness {p}"), "check"),
             Err(e) => reply(e, "help"),
         },
+        Action::BrightnessStep(d) => {
+            let p = (crate::levels::panel_brightness().unwrap_or(50) as i32 + d).clamp(0, 100) as u8;
+            match controls::set_brightness(p) {
+                Ok(()) => reply(format!("Brightness {p}"), "check"),
+                Err(e) => reply(e, "help"),
+            }
+        }
+        Action::Go(said, url) => {
+            let url = url.clone();
+            let _ = shell::run(move || shell::launch(&url));
+            reply(said.clone(), "check")
+        }
         Action::Shell(a) => {
             shell::shell_action(a);
             reply(if *a == "desktop" { "Showing the desktop" } else { "Task Manager" }, "check")
@@ -713,144 +463,42 @@ fn ask(q: &str) -> Reply {
         "name" => answer("I'm Ledge", "Your dock — I listen on this PC only", "help", "I'm Ledge, your dock."),
         _ => answer(
             "Try asking",
-            "“What's the weather?” · “Set a timer for five minutes” · “Open WhatsApp”",
+            "“Set a timer for ten minutes” · “Search for …” · “Pause and lock the computer”",
             "help",
-            "You can ask me the time, the weather or your next meeting, set a timer, control music, or open and close any app.",
+            "You can ask me the time, the weather or your next meeting, set a timer, control music, search the web, ask Claude something, or open and close any app.",
         ),
     }
 }
 
-// ---------- one recognizer for everything ----------
-//
-// A single continuous recognizer hears both "Hey Ledge …" (any time) and plain
-// commands. Plain commands only count while Ledge is "armed": for a few
-// seconds after the mic button, the hotkey, or "Hey Ledge" on its own. With
-// "Hey Ledge" turned off, the recognizer runs only while armed.
+// ---------- listening ----------
 
-const ARM_FOR: Duration = Duration::from_secs(8);
-
-static REC: Mutex<Option<SpeechRecognizer>> = Mutex::new(None);
-static STARTING: Mutex<()> = Mutex::new(());
-static LIST: Mutex<Option<HashMap<String, Action>>> = Mutex::new(None);
-static ARMED: Mutex<Option<Instant>> = Mutex::new(None);
 static SHOWN: AtomicBool = AtomicBool::new(false);
-static GEN: AtomicU64 = AtomicU64::new(0);
-static WATCHING: AtomicBool = AtomicBool::new(false);
-
-/// Splits "(um) hey ledge open whatsapp" into "open whatsapp"; None without a wake phrase.
-/// The wake phrase may come after other words; the earliest (then longest) wins.
-pub fn after_wake(text: &str) -> Option<String> {
-    wake_split(text).map(|(_, rest)| rest)
-}
-
-/// (was it a clear "Hey/Hi/OK Ledge", the command after it).
-pub fn wake_split(text: &str) -> Option<(bool, String)> {
-    let t = format!(" {} ", canon(text));
-    WAKE.iter()
-        .enumerate()
-        .filter_map(|(n, w)| t.find(&format!(" {w} ")).map(|i| (i, std::cmp::Reverse(w.len()), n, i + w.len() + 1)))
-        .min()
-        .map(|(_, _, n, end)| (n < STRONG_WAKES, t[end..].trim().to_string()))
-}
-
-/// Commands that interrupt you if Ledge mishears: these need a confident match.
-fn risky(a: &Action) -> bool {
-    matches!(a, Action::Lock | Action::Close(..) | Action::CloseActive | Action::Screenshot | Action::Radio(_, false) | Action::Shell(_))
-}
-
-#[derive(Debug, PartialEq)]
-pub enum Decision {
-    Ignore,
-    /// Wake up and wait for the command.
-    Arm,
-    Run(String),
-}
-
-/// What to do with something the engine heard. `sure` = medium or high confidence.
-///  - a clear "Hey Ledge" wakes Ledge even when the engine is unsure;
-///  - a near-miss ("hey ledger") only when it's sure;
-///  - risky commands (lock, close, screenshot, radios off) only when it's sure;
-///    otherwise Ledge just wakes and waits for you to say it again;
-///  - without a wake word, a command only counts while Ledge is awake.
-pub fn decide(text: &str, sure: bool, armed: bool, voiced: bool, find: impl Fn(&str) -> Option<Action>) -> Decision {
-    match wake_split(text) {
-        // Your own voice matched "Hey Ledge": a near-miss like "hey lege" is you.
-        Some((strong, _)) if !strong && !sure && !voiced => Decision::Ignore,
-        Some((_, rest)) if rest.is_empty() => Decision::Arm,
-        Some((_, rest)) => match find(&rest) {
-            Some(a) if risky(&a) && !sure => Decision::Arm,
-            Some(_) => Decision::Run(rest),
-            None => Decision::Arm,
-        },
-        // No wake word: only while awake (a strong voice match wakes Ledge first).
-        None if armed => match find(text) {
-            Some(a) if risky(&a) && !sure => Decision::Ignore,
-            Some(_) => Decision::Run(canon(text)),
-            None => Decision::Ignore,
-        },
-        None => Decision::Ignore,
-    }
-}
-
-fn text_case(s: &str) -> String {
-    let mut c = s.chars();
-    c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default()
-}
+/// The card is up and waiting for a request.
+static AWAKE: AtomicBool = AtomicBool::new(false);
+/// Opened with the button or the hotkey, so it was certainly meant for Ledge.
+static ASKED: AtomicBool = AtomicBool::new(false);
+/// One more try after words Ledge couldn't use.
+static RETRIED: AtomicBool = AtomicBool::new(false);
 
 pub(crate) fn log_line(line: &str) {
     log(line);
 }
 
-/// When your own voice last matched "Hey Ledge" (see voicematch.rs), and how surely.
-static VOICE_AT: Mutex<Option<(Instant, bool)>> = Mutex::new(None);
-
-/// Your voice matched within the last few seconds: (any match, a strong one).
-fn voice_matched() -> (bool, bool) {
-    match *VOICE_AT.lock().unwrap_or_else(|e| e.into_inner()) {
-        Some((t, strong)) if t.elapsed() < Duration::from_millis(3500) => (true, strong),
-        _ => (false, false),
-    }
+pub(crate) fn speaking() -> bool {
+    SPEAKING.load(Ordering::SeqCst)
 }
 
-/// Background sound (music, a TV, people talking) can score like your voice for
-/// minutes on end. Each time the voice match wakes Ledge and no command
-/// follows, it needs Windows to hear the words too for a while, longer each
-/// time. "Hey Ledge" that Windows hears always wakes, and any command you give
-/// clears the doubt.
-#[derive(Default)]
-struct Doubt {
-    misses: u32,
-    until: Option<Instant>,
-}
-
-static DOUBT: Mutex<Doubt> = Mutex::new(Doubt { misses: 0, until: None });
-/// The voice match alone opened the card that's up now.
-static BY_VOICE: AtomicBool = AtomicBool::new(false);
-
-/// 20 s after the first wake that led nowhere, doubling up to 10 minutes.
-fn doubt_for(misses: u32) -> Duration {
-    Duration::from_secs((20u64 << misses.saturating_sub(1).min(5)).min(600))
-}
-
-fn doubting() -> bool {
-    DOUBT.lock().unwrap_or_else(|e| e.into_inner()).until.is_some_and(|t| Instant::now() < t)
-}
-
-fn on_voice_match(app: &AppHandle, strong: bool, score: f64) {
-    if SPEAKING.load(Ordering::SeqCst) {
-        return;
-    }
-    let wake = strong && !armed() && !doubting();
-    log(&format!("voice match {score:.2} ({})", if wake { "your voice: waking" } else { "vouching for Windows" }));
-    *VOICE_AT.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), strong));
-    if wake {
-        arm(app, true);
-        BY_VOICE.store(true, Ordering::SeqCst);
-    }
+fn text_case(s: &str) -> String {
+    let mut c = s.trim().chars();
+    c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default()
 }
 
 /// Appends a line to %APPDATA%\Ledge\voice.log (kept under ~128 KB).
 fn log(line: &str) {
+    if cfg!(test) {
+        println!("    {line}");
+        return;
+    }
     let path = config::dir().join("voice.log");
     if std::fs::metadata(&path).is_ok_and(|m| m.len() > 128 * 1024) {
         let _ = std::fs::remove_file(&path);
@@ -860,12 +508,25 @@ fn log(line: &str) {
     }
 }
 
-fn armed() -> bool {
-    ARMED.lock().unwrap_or_else(|e| e.into_inner()).is_some_and(|t| t.elapsed() < ARM_FOR)
-}
-
-fn disarm() {
-    *ARMED.lock().unwrap_or_else(|e| e.into_inner()) = None;
+/// Everything you can say, with your apps in it; looked up again every ten
+/// minutes, in the background, so an answer never waits for it.
+fn phrasebook() -> Arc<Phrasebook> {
+    static BOOK: Mutex<Option<(Instant, Arc<Phrasebook>)>> = Mutex::new(None);
+    let read = || {
+        let b = Arc::new(Phrasebook::new(&shell::apps_cached()));
+        *BOOK.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), b.clone()));
+        b
+    };
+    let now = BOOK.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    match now {
+        Some((at, b)) => {
+            if at.elapsed() > Duration::from_secs(600) {
+                std::thread::spawn(read);
+            }
+            b
+        }
+        None => read(),
+    }
 }
 
 fn hide_later(app: &AppHandle, after: Duration) {
@@ -873,358 +534,113 @@ fn hide_later(app: &AppHandle, after: Duration) {
     let id = CARD.load(Ordering::SeqCst);
     std::thread::spawn(move || {
         std::thread::sleep(after);
-        if !armed() && CARD.load(Ordering::SeqCst) == id {
+        if !AWAKE.load(Ordering::SeqCst) && CARD.load(Ordering::SeqCst) == id {
             show(&app, false);
-            if !config::get().wake_word {
-                stop();
-            }
         }
     });
 }
 
-/// Listen for a command for a few seconds, with the card showing.
-fn arm(app: &AppHandle, chime: bool) {
-    arm_quiet(app);
-    publish(app, "listening", "", &reply("Listening…", "mic"));
+fn wake_up(app: &AppHandle, said: &str, chime: bool) {
+    AWAKE.store(true, Ordering::SeqCst);
+    publish(app, "listening", "", &reply(said, "mic"));
     show(app, true);
     if chime {
         sound("Speech On.wav", false);
     }
 }
 
-/// Count plain commands for a few seconds; if none comes, say so and hide.
-fn arm_quiet(app: &AppHandle) {
-    let at = Instant::now();
-    BY_VOICE.store(false, Ordering::SeqCst);
-    *ARMED.lock().unwrap_or_else(|e| e.into_inner()) = Some(at);
-    let app = app.clone();
-    std::thread::spawn(move || {
-        std::thread::sleep(ARM_FOR);
-        if *ARMED.lock().unwrap_or_else(|e| e.into_inner()) == Some(at) {
-            disarm();
-            if BY_VOICE.swap(false, Ordering::SeqCst) {
-                // Most likely not you at all: leave quietly, and be warier for a while.
-                let mut d = DOUBT.lock().unwrap_or_else(|e| e.into_inner());
-                d.misses += 1;
-                let wait = doubt_for(d.misses);
-                d.until = Some(Instant::now() + wait);
-                drop(d);
-                log(&format!("  nothing followed: voice alone won't wake for {} s", wait.as_secs()));
-                show(&app, false);
-                if !config::get().wake_word {
-                    stop();
-                }
-                return;
-            }
-            publish(&app, "unknown", "", &Reply { said: "I didn't catch that".into(), detail: "Try “what's the weather?” or “open WhatsApp”".into(), icon: "help", speak: None });
-            hide_later(&app, Duration::from_millis(1800));
+fn on_event(app: &AppHandle, e: Event) {
+    match e {
+        Event::Awake => {
+            ASKED.store(false, Ordering::SeqCst);
+            RETRIED.store(false, Ordering::SeqCst);
+            wake_up(app, "Listening…", true);
         }
-    });
+        Event::Words(w) => {
+            if AWAKE.load(Ordering::SeqCst) {
+                publish(app, "listening", "", &reply(text_case(&w), "mic"));
+            }
+        }
+        Event::Said { texts, sure, learn } => {
+            AWAKE.store(false, Ordering::SeqCst);
+            // Not on the listening thread: commands and answers take a while.
+            let app = app.clone();
+            std::thread::spawn(move || {
+                com_init();
+                on_said(&app, &texts, sure, learn);
+            });
+        }
+        Event::Nobody { button } => {
+            AWAKE.store(false, Ordering::SeqCst);
+            if button && ASKED.load(Ordering::SeqCst) {
+                publish(app, "unknown", "", &Reply { said: "I didn't hear anything".into(), detail: "Try “what's the weather?” or “open WhatsApp”".into(), icon: "help", speak: None });
+                hide_later(app, Duration::from_millis(1800));
+            } else {
+                // Most likely not meant for Ledge: leave quietly.
+                show(app, false);
+            }
+        }
+        Event::Broken(e) => {
+            AWAKE.store(false, Ordering::SeqCst);
+            publish(app, "error", "", &Reply { said: "Voice isn't available".into(), detail: e, icon: "help", speak: None });
+            show(app, true);
+            hide_later(app, Duration::from_millis(3600));
+        }
+    }
 }
 
-fn lookup(cmd: &str) -> Option<Action> {
-    LIST.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(&canon(cmd)).cloned())
-}
-
-/// Runs a recognised command, shows the result, and says the answer.
-fn execute(app: &AppHandle, cmd: &str) {
-    disarm();
-    let Some(action) = lookup(cmd) else {
-        publish(app, "unknown", &text_case(cmd), &reply("I didn't catch that", "help"));
-        show(app, true);
-        hide_later(app, Duration::from_millis(1800));
+/// Does what was asked, shows the result, and says the answer.
+fn on_said(app: &AppHandle, texts: &[String], sure: bool, learn: Option<Vec<f32>>) {
+    let book = phrasebook();
+    let found = texts
+        .iter()
+        .filter_map(|t| book.understand(t).map(|u| (t, u)))
+        // Only half sure it was for Ledge: just a clear, harmless request counts.
+        .find(|(_, u)| sure || (u.exact && !u.actions.iter().any(risky)));
+    log(&format!("heard {texts:?} -> {}", found.as_ref().map(|(_, u)| format!("{:?}", u.actions)).unwrap_or_else(|| "nothing I can do".into())));
+    let Some((text, u)) = found else {
+        if !sure {
+            return;
+        }
+        let heard = texts.first().map(|t| text_case(t)).unwrap_or_default();
+        if RETRIED.swap(true, Ordering::SeqCst) {
+            publish(app, "unknown", &heard, &reply("I can't do that yet", "help"));
+            show(app, true);
+            hide_later(app, Duration::from_millis(2200));
+        } else {
+            wake_up(app, if heard.is_empty() { "Say that again?" } else { "Didn't get that. Say it again?" }, false);
+            ear::arm();
+            start_ear(app);
+        }
         return;
     };
-    *DOUBT.lock().unwrap_or_else(|e| e.into_inner()) = Doubt::default();
-    if action == Action::Cancel {
+    ear::trusted();
+    RETRIED.store(false, Ordering::SeqCst);
+    // It was you, and your voice match missed it: keep it as a new sample.
+    if let Some(clip) = learn {
+        std::thread::spawn(move || crate::voicematch::learn(&clip));
+    }
+    if u.actions == [Action::Cancel] {
+        hush();
         show(app, false);
         return;
     }
-    let r = run(app, &action);
-    log(&format!("  -> {:?}: {}", action, r.said));
-    publish(app, "done", &text_case(cmd), &r);
+    let replies: Vec<Reply> = u.actions.iter().map(|a| run(app, a)).collect();
+    let r = Reply {
+        said: replies.iter().map(|r| r.said.as_str()).filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · "),
+        detail: replies.iter().map(|r| r.detail.as_str()).find(|d| !d.is_empty()).unwrap_or_default().to_string(),
+        icon: replies[0].icon,
+        speak: Some(replies.iter().filter_map(|r| r.speak.as_deref()).collect::<Vec<_>>().join(" ")).filter(|s| !s.is_empty()),
+    };
+    publish(app, "done", &text_case(text), &r);
     show(app, true);
-    let app = app.clone();
-    std::thread::spawn(move || {
-        let start = Instant::now();
-        if let Some(s) = &r.speak {
-            say(s);
-        }
-        // Answers stay long enough to read; quick actions just confirm.
-        let keep = if r.speak.is_some() { Duration::from_millis(5000) } else { Duration::from_millis(1800) };
-        hide_later(&app, keep.saturating_sub(start.elapsed()).max(Duration::from_millis(900)));
-    });
-}
-
-fn on_result(app: &AppHandle, text: &str, conf: SpeechRecognitionConfidence) {
-    let level = match conf {
-        SpeechRecognitionConfidence::High => "high",
-        SpeechRecognitionConfidence::Medium => "medium",
-        SpeechRecognitionConfidence::Low => "low",
-        _ => "rejected",
-    };
-    log(&format!("heard \"{text}\" ({level}){}", if SPEAKING.load(Ordering::SeqCst) { " [ignored: speaking]" } else { "" }));
-    RESULTS.fetch_add(1, Ordering::SeqCst);
-    if text.trim().is_empty() || SPEAKING.load(Ordering::SeqCst) {
-        return;
+    let start = Instant::now();
+    if let Some(s) = &r.speak {
+        say(s);
     }
-    // Already handled from the live words (the engine was slow to finish).
-    if FALLBACK.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|(t, at)| at.elapsed() < Duration::from_secs(4) && *t == after_wake(text).unwrap_or_else(|| canon(text))) {
-        return;
-    }
-    if conf == SpeechRecognitionConfidence::Rejected {
-        return;
-    }
-    let sure = matches!(conf, SpeechRecognitionConfidence::High | SpeechRecognitionConfidence::Medium);
-    let (voiced, voiced_strong) = voice_matched();
-    // Windows was sure it heard just "Hey Ledge" but your voice didn't match:
-    // keep that moment as a new sample, so the match keeps learning your voice.
-    if sure && !voiced_strong && after_wake(text).is_some_and(|r| r.is_empty()) && matches!(wake_split(text), Some((true, _))) {
-        std::thread::spawn(|| {
-            std::thread::sleep(Duration::from_millis(300));
-            crate::voicematch::learn_last();
-        });
-    }
-    match decide(text, sure, armed(), voiced, lookup) {
-        Decision::Run(cmd) => execute(app, &cmd),
-        Decision::Arm => {
-            if !armed() {
-                arm(app, true);
-            }
-        }
-        Decision::Ignore => log("  (ignored: not sure enough)"),
-    }
-}
-
-/// Live words while you speak: shows the card as soon as "Hey Ledge" is heard.
-fn on_hypothesis(app: &AppHandle, text: &str) {
-    if SPEAKING.load(Ordering::SeqCst) {
-        return;
-    }
-    {
-        static LAST: Mutex<String> = Mutex::new(String::new());
-        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-        if *last != text {
-            *last = text.to_string();
-            log(&format!("hearing \"{text}\""));
-        }
-    }
-    // Live words are guesses: they never wake Ledge by themselves (that's what
-    // made it start on its own). While it's awake they show as you speak.
-    if armed() {
-        let words = after_wake(text).unwrap_or_else(|| canon(text));
-        if !words.is_empty() {
-            publish(app, "listening", "", &reply(text_case(&words), "mic"));
-        }
-    }
-    // If Windows drops the final result (it does, for quiet or quick speech),
-    // act on the last live words once you've paused: only for a clear
-    // "Hey Ledge ..." (or while awake), and never for a risky command.
-    let id = HYP.fetch_add(1, Ordering::SeqCst) + 1;
-    let seen = RESULTS.load(Ordering::SeqCst);
-    let (app, text) = (app.clone(), text.to_string());
-    std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(1100));
-        if HYP.load(Ordering::SeqCst) != id || RESULTS.load(Ordering::SeqCst) != seen || SPEAKING.load(Ordering::SeqCst) {
-            return;
-        }
-        if matches!(wake_split(&text), Some((false, _))) {
-            return;
-        }
-        match decide(&text, false, armed(), voice_matched().0, lookup) {
-            Decision::Run(cmd) => {
-                log(&format!("live words \"{text}\": no final result, running it"));
-                *FALLBACK.lock().unwrap_or_else(|e| e.into_inner()) = Some((canon(&cmd), Instant::now()));
-                execute(&app, &cmd);
-            }
-            Decision::Arm if wake_split(&text).is_some() => {
-                log(&format!("live words \"{text}\": waking"));
-                arm(&app, true);
-            }
-            _ => {}
-        }
-    });
-}
-
-static HYP: AtomicU64 = AtomicU64::new(0);
-static RESULTS: AtomicU64 = AtomicU64::new(0);
-static FALLBACK: Mutex<Option<(String, Instant)>> = Mutex::new(None);
-
-fn stop() {
-    GEN.fetch_add(1, Ordering::SeqCst);
-    let r = REC.lock().unwrap_or_else(|e| e.into_inner()).take();
-    if let Some(r) = r {
-        if let Ok(s) = r.ContinuousRecognitionSession() {
-            let _ = s.StopAsync().and_then(|op| op.join());
-        }
-        let _ = r.Close();
-    }
-}
-
-fn running() -> bool {
-    REC.lock().unwrap_or_else(|e| e.into_inner()).is_some()
-}
-
-/// The recognition language: your first English language if Windows can
-/// recognise it (en-IN here), else Windows' speech language.
-fn language() -> Option<windows::Globalization::Language> {
-    use windows::System::UserProfile::GlobalizationPreferences;
-    let supported = SpeechRecognizer::SupportedGrammarLanguages().ok()?;
-    let tags: Vec<String> = (0..supported.Size().ok()?).filter_map(|i| supported.GetAt(i).ok()?.LanguageTag().ok().map(|t| t.to_string())).collect();
-    let prefs = GlobalizationPreferences::Languages().ok()?;
-    for i in 0..prefs.Size().ok()? {
-        let p = prefs.GetAt(i).ok()?.to_string();
-        if !p.to_lowercase().starts_with("en") {
-            continue;
-        }
-        if let Some(t) = tags.iter().find(|t| t.eq_ignore_ascii_case(&p)) {
-            return windows::Globalization::Language::CreateLanguage(&HSTRING::from(t.as_str())).ok();
-        }
-    }
-    None
-}
-
-fn new_recognizer(lang: &Option<windows::Globalization::Language>) -> Result<SpeechRecognizer, String> {
-    match lang {
-        Some(l) => SpeechRecognizer::Create(l),
-        None => SpeechRecognizer::new(),
-    }
-    .map_err(|_| "Windows speech recognition isn't available (add an English speech pack in Settings → Time & language → Speech)".to_string())
-}
-
-/// Compiles the grammar; falls back to a plain phrase list if Windows rejects it.
-fn build(apps: &[shell::AppEntry], list: &[(String, Action)]) -> Result<SpeechRecognizer, String> {
-    let lang = language();
-    let tag = lang.as_ref().and_then(|l| l.LanguageTag().ok()).map(|t| t.to_string()).unwrap_or_else(|| "en-US".into());
-    let path = config::dir().join("voice-grammar.xml");
-    let r = new_recognizer(&lang)?;
-    let grammar_ok = std::fs::write(&path, grammar(&tag, apps)).is_ok()
-        && (|| -> windows::core::Result<bool> {
-            let file = windows::Storage::StorageFile::GetFileFromPathAsync(&HSTRING::from(path.as_os_str()))?.join()?;
-            let c = SpeechRecognitionGrammarFileConstraint::CreateWithTag(&file, &HSTRING::from("ledge"))?;
-            r.Constraints()?.Append(&c)?;
-            Ok(r.CompileConstraintsAsync()?.join()?.Status()? == SpeechRecognitionResultStatus::Success)
-        })()
-        .unwrap_or(false);
-    if grammar_ok {
-        log(&format!("recognizer ready: grammar, {tag}, {} phrases", list.len()));
-        return Ok(r);
-    }
-    let _ = r.Close();
-    log("grammar rejected; using a phrase list");
-    let r = new_recognizer(&lang)?;
-    let mut words: Vec<HSTRING> = WAKE.iter().map(|w| HSTRING::from(*w)).collect();
-    for (p, _) in list {
-        words.push(HSTRING::from(p.as_str()));
-        for w in WAKE.iter().take(2) {
-            words.push(HSTRING::from(format!("{w} {p}")));
-        }
-    }
-    let iter: windows_collections::IIterable<HSTRING> = words.into();
-    let c = SpeechRecognitionListConstraint::Create(&iter).map_err(|e| e.message().to_string())?;
-    r.Constraints().and_then(|cs| cs.Append(&c)).map_err(|e| e.message().to_string())?;
-    let compiled = r.CompileConstraintsAsync().and_then(|op| op.join()).map_err(|e| e.message().to_string())?;
-    if compiled.Status().ok() != Some(SpeechRecognitionResultStatus::Success) {
-        return Err("Speech recognition couldn't start — check the microphone is allowed for desktop apps".into());
-    }
-    log(&format!("recognizer ready: phrase list, {tag}"));
-    Ok(r)
-}
-
-/// Starts the recognizer if it isn't running. Takes a second or two the first time.
-fn ensure_running(app: &AppHandle) -> Result<(), String> {
-    use windows::Foundation::TypedEventHandler;
-    use windows::Media::SpeechRecognition::{
-        SpeechContinuousRecognitionCompletedEventArgs, SpeechContinuousRecognitionResultGeneratedEventArgs,
-        SpeechContinuousRecognitionSession, SpeechRecognitionHypothesisGeneratedEventArgs,
-    };
-    let _one = STARTING.lock().unwrap_or_else(|e| e.into_inner());
-    if running() {
-        return Ok(());
-    }
-    let seq = GEN.load(Ordering::SeqCst);
-    let apps = shell::apps_cached();
-    let list = phrases(&apps);
-    *LIST.lock().unwrap_or_else(|e| e.into_inner()) = Some(list.iter().map(|(p, a)| (canon(p), a.clone())).collect());
-    let r = build(&apps, &list).inspect_err(|e| log(&format!("start failed: {e}")))?;
-    let h = app.clone();
-    let _ = r.HypothesisGenerated(&TypedEventHandler::<SpeechRecognizer, SpeechRecognitionHypothesisGeneratedEventArgs>::new(move |_, args| {
-        if let Some(t) = args.as_ref().and_then(|a| a.Hypothesis().ok()).and_then(|h| h.Text().ok()) {
-            let app = h.clone();
-            let text = t.to_string();
-            std::thread::spawn(move || on_hypothesis(&app, &text));
-        }
-        Ok(())
-    }));
-    watch_state(&r);
-    let session = r.ContinuousRecognitionSession().map_err(|e| e.message().to_string())?;
-    let _ = session.SetAutoStopSilenceTimeout(windows::Foundation::TimeSpan { Duration: 24 * 3600 * 10_000_000 });
-    let a = app.clone();
-    session
-        .ResultGenerated(&TypedEventHandler::<SpeechContinuousRecognitionSession, SpeechContinuousRecognitionResultGeneratedEventArgs>::new(
-            move |_, args| {
-                let Some(args) = args.as_ref() else { return Ok(()) };
-                let res = args.Result()?;
-                let text = res.Text()?.to_string();
-                let conf = res.Confidence()?;
-                let app = a.clone();
-                std::thread::spawn(move || on_result(&app, &text, conf));
-                Ok(())
-            },
-        ))
-        .map_err(|e| e.message().to_string())?;
-    // The session can end on its own (sleep, mic change): start again if still wanted.
-    let again = app.clone();
-    session
-        .Completed(&TypedEventHandler::<SpeechContinuousRecognitionSession, SpeechContinuousRecognitionCompletedEventArgs>::new(move |_, args| {
-            let status = args.as_ref().and_then(|a| a.Status().ok()).map(|s| s.0).unwrap_or(-1);
-            log(&format!("session ended (status {status})"));
-            let app = again.clone();
-            if GEN.load(Ordering::SeqCst) == seq {
-                std::thread::spawn(move || {
-                    if let Some(r) = REC.lock().unwrap_or_else(|e| e.into_inner()).take() {
-                        let _ = r.Close();
-                    }
-                    std::thread::sleep(Duration::from_secs(2));
-                    if GEN.load(Ordering::SeqCst) == seq && (config::get().wake_word || armed()) {
-                        com_init();
-                        let _ = ensure_running(&app);
-                    }
-                });
-            }
-            Ok(())
-        }))
-        .map_err(|e| e.message().to_string())?;
-    session.StartAsync().and_then(|op| op.join()).map_err(|e| e.message().to_string())?;
-    *REC.lock().unwrap_or_else(|e| e.into_inner()) = Some(r);
-    Ok(())
-}
-
-/// Logs what the engine is doing (capturing, sound, speech, paused…) — the
-/// first thing to read when "Hey Ledge" doesn't respond.
-fn watch_state(r: &SpeechRecognizer) {
-    use windows::Foundation::TypedEventHandler;
-    use windows::Media::SpeechRecognition::SpeechRecognizerStateChangedEventArgs;
-    static LAST: Mutex<String> = Mutex::new(String::new());
-    let _ = r.StateChanged(&TypedEventHandler::<SpeechRecognizer, SpeechRecognizerStateChangedEventArgs>::new(|_, args| {
-        let state = args.as_ref().and_then(|a| a.State().ok()).map(|s| s.0).unwrap_or(-1);
-        let name = match state {
-            0 => "idle",
-            1 => "capturing",
-            2 => "processing",
-            3 => "sound started",
-            4 => "sound ended",
-            5 => "speech detected",
-            6 => "paused",
-            _ => "unknown",
-        };
-        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-        if *last != name {
-            *last = name.to_string();
-            log(&format!("engine: {name}"));
-        }
-        Ok(())
-    }));
+    // Answers stay long enough to read; quick actions just confirm.
+    let keep = Duration::from_millis(if r.speak.is_some() { 5000 } else { 1800 });
+    hide_later(app, keep.saturating_sub(start.elapsed()).max(Duration::from_millis(900)));
 }
 
 fn com_init() {
@@ -1233,67 +649,33 @@ fn com_init() {
     }
 }
 
-/// Mic button / hotkey: listen for one command (or close the card if it's open).
+fn start_ear(app: &AppHandle) {
+    let app = app.clone();
+    ear::ensure(move |e| on_event(&app, e));
+}
+
+/// Mic button / hotkey: listen for one request (or close the card if it's open).
 pub fn listen(app: &AppHandle) {
-    if armed() {
-        disarm();
+    if AWAKE.swap(false, Ordering::SeqCst) {
+        ear::cancel();
         show(app, false);
         return;
     }
-    if BUSY.swap(true, Ordering::SeqCst) {
-        return;
-    }
-    let app = app.clone();
-    std::thread::spawn(move || {
-        com_init();
-        publish(&app, "listening", "", &reply("Listening…", "mic"));
-        show(&app, true);
-        match ensure_running(&app) {
-            Ok(()) => arm(&app, false),
-            Err(e) => {
-                publish(&app, "error", "", &Reply { said: "Voice isn't available".into(), detail: e, icon: "help", speak: None });
-                std::thread::sleep(Duration::from_millis(3200));
-                show(&app, false);
-            }
-        }
-        BUSY.store(false, Ordering::SeqCst);
-    });
+    hush();
+    ASKED.store(true, Ordering::SeqCst);
+    RETRIED.store(false, Ordering::SeqCst);
+    wake_up(app, "Listening…", false);
+    ear::arm();
+    start_ear(app);
+    std::thread::spawn(phrasebook);
 }
 
 /// Turns the "Hey Ledge" listener on or off (Settings → General → Voice).
 pub fn set_wake(app: &AppHandle, on: bool) {
-    if !on {
-        crate::voicematch::stop();
-        if !armed() {
-            stop();
-        }
-        return;
-    }
-    let vm = app.clone();
-    crate::voicematch::start(move |strong, score| {
-        let app = vm.clone();
-        std::thread::spawn(move || on_voice_match(&app, strong, score));
-    });
-    let a = app.clone();
-    std::thread::spawn(move || {
-        com_init();
-        let r = ensure_running(&a);
-        hub::publish(&a, "voice-wake", &serde_json::json!({ "on": r.is_ok(), "error": r.err() }));
-    });
-    // A watchdog: if the listener ever stops (sleep, a new microphone, an
-    // error), bring it back within half a minute.
-    if !WATCHING.swap(true, Ordering::SeqCst) {
-        let app = app.clone();
-        std::thread::spawn(move || {
-            com_init();
-            loop {
-                std::thread::sleep(Duration::from_secs(30));
-                if config::get().wake_word && !running() && !BUSY.load(Ordering::SeqCst) {
-                    log("watchdog: restarting the listener");
-                    let _ = ensure_running(&app);
-                }
-            }
-        });
+    ear::set_wake(on);
+    if on {
+        start_ear(app);
+        std::thread::spawn(phrasebook);
     }
 }
 
@@ -1320,6 +702,7 @@ fn show(app: &AppHandle, on: bool) {
         let (pw, ph) = ((CARD_W * s) as i32, (CARD_H * s) as i32);
         let x = (g.mon_left + g.mon_right) / 2 - pw / 2;
         let y = g.dock_top - (12.0 * s) as i32 - ph;
+        crate::flyout::acrylic(h, crate::glass::tint_at(x, y, pw, ph));
         let _ = SetWindowPos(h, Some(HWND_TOPMOST), x, y, pw, ph, SWP_NOACTIVATE);
         let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
     }
@@ -1333,102 +716,6 @@ pub const CARD_H: f64 = 84.0;
 mod tests {
     use super::*;
     use serde_json::json;
-
-    #[test]
-    fn wakes_that_lead_nowhere_grow_rarer() {
-        let s: Vec<u64> = [1, 2, 3, 4, 5, 6, 60].iter().map(|n| doubt_for(*n).as_secs()).collect();
-        assert_eq!(s, [20, 40, 80, 160, 320, 600, 600]);
-    }
-
-    #[test]
-    fn wake_phrase_splits_off_the_command() {
-        assert_eq!(after_wake("Hey Ledge open WhatsApp").as_deref(), Some("open whatsapp"));
-        assert_eq!(after_wake("hey ledge").as_deref(), Some(""));
-        assert_eq!(after_wake("OK Ledge, what's the time?").as_deref(), Some("whats the time"));
-        assert_eq!(after_wake("hey ledger").as_deref(), Some(""));
-        assert_eq!(after_wake("um so hey ledge open spotify").as_deref(), Some("open spotify"));
-        assert_eq!(after_wake("ledge what time is it"), None, "a bare 'ledge' is too easy to hear by accident");
-        assert_eq!(after_wake("the knowledge base"), None);
-        assert_eq!(after_wake("open whatsapp"), None);
-    }
-
-    #[test]
-    fn only_confident_matches_do_risky_things() {
-        let apps = vec![shell::AppEntry { name: "WhatsApp".into(), id: "w".into() }];
-        let map: HashMap<String, Action> = phrases(&apps).into_iter().map(|(p, a)| (canon(&p), a)).collect();
-        let find = |c: &str| map.get(&canon(c)).cloned();
-        // The 13:50 mishearing that locked the PC: unsure + near-miss wake.
-        assert_eq!(decide("hey lege lock", false, false, false, find), Decision::Ignore);
-        assert_eq!(decide("hey ledges screenshot", false, false, false, find), Decision::Ignore);
-        // A clear wake but an unsure risky command: wake and wait, don't act.
-        assert_eq!(decide("hey ledge lock", false, false, false, find), Decision::Arm);
-        assert_eq!(decide("hey ledge close whatsapp", false, false, false, find), Decision::Arm);
-        assert_eq!(decide("hey ledge close whatsapp", true, false, false, find), Decision::Run("close whatsapp".into()));
-        // Clear wake, harmless command: runs even when unsure (so it isn't deaf).
-        assert_eq!(decide("hey ledge what time is it", false, false, false, find), Decision::Run("what time is it".into()));
-        assert_eq!(decide("hey ledge", false, false, false, find), Decision::Arm);
-        // A near-miss wake counts when the engine is sure.
-        assert_eq!(decide("hey ledger open whatsapp", true, false, false, find), Decision::Run("open whatsapp".into()));
-        // No wake word: only while awake, and risky only when sure.
-        assert_eq!(decide("open whatsapp", true, false, false, find), Decision::Ignore);
-        assert_eq!(decide("open whatsapp", false, true, false, find), Decision::Run("open whatsapp".into()));
-        assert_eq!(decide("lock", false, true, false, find), Decision::Ignore);
-        assert_eq!(decide("lock", true, true, false, find), Decision::Run("lock".into()));
-        // Your voice matched: "hey lege" (unsure) is you; a risky command still needs a sure match.
-        assert_eq!(decide("hey lege what time is it", false, false, true, find), Decision::Run("what time is it".into()));
-        assert_eq!(decide("hey lege lock", false, false, true, find), Decision::Arm);
-        assert_eq!(decide("what time is it", false, false, true, find), Decision::Ignore, "a vouch alone never runs a bare command");
-    }
-
-    #[test]
-    fn canon_matches_any_spelling() {
-        assert_eq!(canon("Volume 40"), "volume forty");
-        assert_eq!(canon("volume forty"), "volume forty");
-        assert_eq!(canon("Turn off Wi-Fi"), "turn off wi fi");
-        assert_eq!(canon("What's the weather?"), "whats the weather");
-        assert_eq!(num_words(45), "forty five");
-        assert_eq!(num_words(100), "one hundred");
-    }
-
-    #[test]
-    fn builds_phrases_for_apps_and_commands() {
-        let apps = vec![
-            shell::AppEntry { name: "WhatsApp".into(), id: "5319275A.WhatsAppDesktop_cv1g1gvanyjgm!App".into() },
-            shell::AppEntry { name: "Google Chrome".into(), id: "Chrome".into() },
-            shell::AppEntry { name: "Calendar".into(), id: "cal".into() },
-        ];
-        let p = phrases(&apps);
-        let find = |s: &str| p.iter().find(|(x, _)| canon(x) == canon(s)).map(|(_, a)| a.clone());
-        assert!(matches!(find("open whatsapp"), Some(Action::Open(n, _)) if n == "WhatsApp"));
-        assert!(matches!(find("open chrome"), Some(Action::Open(n, _)) if n == "Google Chrome"));
-        assert!(matches!(find("switch to google chrome"), Some(Action::Open(..))));
-        assert!(matches!(find("close whatsapp"), Some(Action::Close(n, _)) if n == "WhatsApp"));
-        assert!(matches!(find("quit chrome"), Some(Action::Close(n, _)) if n == "Google Chrome"));
-        assert_eq!(find("close this window"), Some(Action::CloseActive));
-        assert_eq!(find("open calendar"), Some(Action::Panel("calendar")), "commands win over apps");
-        assert_eq!(find("volume 40"), Some(Action::Volume(Some(0.4), false)));
-        assert_eq!(find("what's the weather"), Some(Action::Ask("weather")));
-        assert_eq!(find("what time is it"), Some(Action::Ask("time")));
-        assert_eq!(find("set a timer for 5 minutes"), Some(Action::Timer(300)));
-        assert_eq!(find("turn on do not disturb"), Some(Action::Dnd(true)));
-        // Every phrase is unique, so a match is never ambiguous.
-        let mut all: Vec<_> = p.iter().map(|(x, _)| canon(x)).collect();
-        all.sort();
-        let n = all.len();
-        all.dedup();
-        assert_eq!(n, all.len());
-    }
-
-    #[test]
-    fn grammar_is_compact_and_escaped() {
-        let apps = vec![shell::AppEntry { name: "Tom & Jerry".into(), id: "x".into() }];
-        let g = grammar("en-IN", &apps);
-        assert!(g.contains(r#"xml:lang="en-IN""#));
-        assert!(g.contains("<item>tom jerry</item>"));
-        assert!(!g.contains("& "));
-        assert!(g.contains("<item>hey ledge</item>"));
-        assert!(g.len() < 40_000, "grammar is {} bytes", g.len());
-    }
 
     #[test]
     fn answers_read_naturally() {
@@ -1463,44 +750,6 @@ mod tests {
         assert_eq!(duration_words(300), "5 minutes");
         assert_eq!(duration_words(90), "1 minute and 30 seconds");
         assert_eq!(duration_words(3600), "1 hour");
-    }
-
-    /// Compiles the real grammar with Windows' speech engine.
-    /// `cargo test --lib voice::tests::live_grammar_compiles -- --ignored --nocapture`
-    #[test]
-    #[ignore]
-    fn live_grammar_compiles() {
-        com_init();
-        let apps = shell::apps_cached();
-        let list = phrases(&apps);
-        let lang = language();
-        println!("language: {:?}", lang.as_ref().and_then(|l| l.LanguageTag().ok()));
-        println!("apps: {}, phrases: {}, grammar bytes: {}", apps.len(), list.len(), grammar("en-IN", &apps).len());
-        let r = build(&apps, &list).expect("recognizer");
-        let _ = r.Close();
-        let log = std::fs::read_to_string(config::dir().join("voice.log")).unwrap_or_default();
-        let last = log.lines().last().unwrap_or("");
-        println!("{last}");
-        assert!(last.contains("grammar"), "grammar was rejected: {last}");
-    }
-
-    /// Runs the real listener for 12 s and prints what the engine does.
-    #[test]
-    #[ignore]
-    fn live_listen() {
-        com_init();
-        let apps = shell::apps_cached();
-        let list = phrases(&apps);
-        let r = build(&apps, &list).expect("recognizer");
-        watch_state(&r);
-        let s = r.ContinuousRecognitionSession().unwrap();
-        s.StartAsync().unwrap().join().unwrap();
-        std::thread::sleep(Duration::from_secs(12));
-        let _ = s.StopAsync().and_then(|o| o.join());
-        let log = std::fs::read_to_string(config::dir().join("voice.log")).unwrap_or_default();
-        for l in log.lines().rev().take(12).collect::<Vec<_>>().into_iter().rev() {
-            println!("{l}");
-        }
     }
 
     #[test]

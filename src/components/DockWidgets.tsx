@@ -11,6 +11,7 @@ import {
   sendVolume,
   useAccent,
   useFrame,
+  useIcon,
   useNow,
   useVolume,
   type AiUsage,
@@ -21,8 +22,10 @@ import {
   type Portfolio,
   type SystemStats,
   type Weather,
+  type WinInfo,
 } from "../ipc";
-import { Bluetooth, Bolt, ChatTile, ClaudeTile, FundTile, Next, Offline, Pause, Play, Prev, Speaker, WeatherGlyph, WifiLevel, Ethernet, Plane } from "./glyphs";
+import { usePreview } from "./Apps";
+import { Bluetooth, Bolt, ChatTile, ClaudeTile, FundTile, Next, Offline, Pause, Play, Prev, Speaker, WeatherGlyph, WHATSAPP_APP, WifiLevel, Ethernet, Plane } from "./glyphs";
 
 export const tone = (pct: number) => (pct >= 85 ? "red" : pct >= 60 ? "amber" : "green");
 
@@ -74,6 +77,8 @@ export type ClaudeView = {
    */
   source: "plan" | "calibrated" | "local";
   limited: boolean;
+  /** Which limit is stopping you: the week's outlasts the 5-hour one. */
+  limitedWeek: boolean;
   /** The weekly number is a real share of the limit (not a comparison with your busiest week). */
   weekExact: boolean;
   /** Where "plan" numbers come from: "claude.ai" (matches Claude's Usage page) or "claude-code". */
@@ -84,31 +89,39 @@ export function claudeView(ai: AiUsage | null, plan: PlanLimits | null, now: num
   const c = ai?.claude;
   if (!c?.available && !plan?.fiveHour) return null;
   const live = !!c?.lastActivity && now - c.lastActivity < 3 * 60_000;
-  if (plan?.enabled && plan.fiveHour) {
+  // A reading that couldn't be renewed for half an hour is no longer the truth.
+  if (plan?.enabled && plan.fiveHour && now - (plan.fetchedAt ?? 0) < 30 * 60_000) {
+    // A window that has reset since the reading starts again at zero.
+    const used = (w: PlanLimits["fiveHour"]) => (w && !(w.resetsAt && w.resetsAt <= now) ? w.usedPercent : 0);
+    const [five, week] = [used(plan.fiveHour), used(plan.sevenDay)];
     return {
-      sessionPct: plan.fiveHour.usedPercent,
-      weekPct: plan.sevenDay?.usedPercent ?? 0,
+      sessionPct: five,
+      weekPct: week,
       resetsAt: plan.fiveHour.resetsAt,
       weekResetsAt: plan.sevenDay?.resetsAt ?? null,
       live,
       source: "plan",
-      limited: plan.fiveHour.usedPercent >= 100,
+      limited: five >= 100 || week >= 100,
+      limitedWeek: week >= 100,
       weekExact: !!plan.sevenDay,
       via: plan.source,
     };
   }
-  if (c?.fiveHourLimit) {
-    const limited = !!c.limitedUntil && c.limitedUntil > now;
-    const five = limited && c.limitedKind?.includes("five") ? 100 : (c.sessionTokens / c.fiveHourLimit) * 100;
-    const week = c.weekLimit ? (c.weekTokens / c.weekLimit) * 100 : c.peakWeekTokens ? (c.weekTokens / c.peakWeekTokens) * 100 : 0;
+  const limited = !!c?.limitedUntil && c.limitedUntil > now;
+  // Past the learned limit and still going: it's out of date, so it measures nothing.
+  if (c?.fiveHourLimit && (limited || c.sessionTokens <= c.fiveHourLimit)) {
+    const byWeek = limited && !!c.limitedKind?.includes("seven");
+    const five = limited && !byWeek ? 100 : (c.sessionTokens / c.fiveHourLimit) * 100;
+    const week = c.weekLimit ? ((c.weekWindowTokens ?? c.weekTokens) / c.weekLimit) * 100 : c.peakWeekTokens ? (c.weekTokens / c.peakWeekTokens) * 100 : 0;
     return {
       sessionPct: Math.min(100, five),
-      weekPct: Math.min(100, limited && c.limitedKind?.includes("seven") ? 100 : week),
-      resetsAt: limited ? c.limitedUntil : c.sessionResetsAt,
-      weekResetsAt: null,
+      weekPct: Math.min(100, byWeek ? 100 : week),
+      resetsAt: limited && !byWeek ? c.limitedUntil : c.sessionResetsAt,
+      weekResetsAt: byWeek ? c.limitedUntil : c.weekResetsAt,
       live,
       source: "calibrated",
       limited,
+      limitedWeek: byWeek,
       weekExact: !!c.weekLimit,
       via: "",
     };
@@ -121,6 +134,7 @@ export function claudeView(ai: AiUsage | null, plan: PlanLimits | null, now: num
     live,
     source: "local",
     limited: false,
+    limitedWeek: false,
     weekExact: false,
     via: "",
   };
@@ -141,9 +155,11 @@ export function ClaudeCard({ ai, plan }: { ai: AiUsage | null; plan: PlanLimits 
   if (!v) return null;
   const c = ai?.claude;
   const exact = v.source !== "local";
+  // "~" marks what Ledge worked out itself; Claude's own numbers stand alone.
+  const about = v.source === "plan" ? "" : "~";
   const rows: [string, number, string, string, boolean][] = [
-    ["5h", v.sessionPct, resetLabel(v.resetsAt, now), exact ? `${Math.round(v.sessionPct)}%` : fmtTokens(c?.sessionTokens ?? 0), true],
-    ["Week", v.weekPct, resetLabel(v.weekResetsAt, now), v.weekExact ? `${Math.round(v.weekPct)}%` : fmtTokens(c?.weekTokens ?? 0), false],
+    ["5h", v.sessionPct, resetLabel(v.resetsAt, now), exact ? `${about}${Math.round(v.sessionPct)}%` : fmtTokens(c?.sessionTokens ?? 0), true],
+    ["Week", v.weekPct, resetLabel(v.weekResetsAt, now), v.weekExact ? `${about}${Math.round(v.weekPct)}%` : fmtTokens(c?.weekTokens ?? 0), false],
   ];
   return (
     <button
@@ -155,7 +171,7 @@ export function ClaudeCard({ ai, plan }: { ai: AiUsage | null; plan: PlanLimits 
           ? v.via === "claude.ai"
             ? "Exact — the same numbers as claude.ai → Settings → Usage"
             : "Claude plan limits, live from Anthropic"
-          : "Estimate from Claude Code's logs. Connect claude.ai (click → Connect) for the exact numbers."
+          : `Estimate from Claude Code's logs${plan?.error ? ` (${plan.error})` : ""}. Click to connect claude.ai for the exact numbers.`
       }
     >
       <div className="tile-wrap">
@@ -166,7 +182,7 @@ export function ClaudeCard({ ai, plan }: { ai: AiUsage | null; plan: PlanLimits 
         {rows.map(([label, pct, reset, val, first]) => (
           <div className="claude-row" key={label}>
             <span className="lbl">{label}</span>
-            <Bar pct={pct} live={first && v.live} tone={first ? undefined : "blue"} />
+            <Bar pct={pct} live={first && v.live} tone={(first ? exact : v.weekExact) ? (first ? undefined : "blue") : "idle"} />
             <span className="dim">{reset}</span>
             <span className="val">{val}</span>
           </div>
@@ -247,31 +263,73 @@ export function MediaCard({ m }: { m: NowPlaying | null }) {
 
 // ---------- WhatsApp ----------
 
-export function WhatsAppCard({ n }: { n: NotifCenter | null }) {
+const WHATSAPP_ID = "5319275A.WhatsAppDesktop_cv1g1gvanyjgm!App";
+const ago = (at: number, now: number) => {
+  const m = Math.floor((now - at) / 60_000);
+  return m < 1 ? "now" : m < 60 ? `${m}m` : m < 1440 ? `${Math.floor(m / 60)}h` : `${Math.floor(m / 1440)}d`;
+};
+
+/**
+ * WhatsApp's icon on the dock: click it like any app. With nothing unread it's
+ * just the icon; new messages open it out, and several chats take turns.
+ */
+export function WhatsAppCard({ n, windows }: { n: NotifCenter | null; windows: WinInfo[] }) {
   const ref = useRef<HTMLButtonElement>(null);
+  const now = useNow(15_000);
+  const { onEnter, onLeave, hideNow, onPress } = usePreview(ref, windows, useIcon(WHATSAPP_APP));
   const [bump, setBump] = useState(false);
-  const count = n?.whatsapp.count ?? 0;
-  const prev = useRef(count);
+  const [turn, setTurn] = useState(0);
+  const chats = n?.whatsapp.chats ?? [];
+  const newest = chats[0]?.at ?? 0;
+  const seen = useRef(newest);
   useEffect(() => {
-    if (count > prev.current) {
-      setBump(true);
-      const t = setTimeout(() => setBump(false), 900);
-      prev.current = count;
-      return () => clearTimeout(t);
-    }
-    prev.current = count;
-  }, [count]);
+    const fresh = newest > seen.current;
+    seen.current = Math.max(seen.current, newest);
+    setTurn(0);
+    if (!fresh) return;
+    setBump(true);
+    const t = setTimeout(() => setBump(false), 900);
+    return () => clearTimeout(t);
+  }, [newest]);
+  useEffect(() => {
+    if (chats.length < 2) return;
+    const t = setInterval(() => setTurn((x) => x + 1), 5000);
+    return () => clearInterval(t);
+  }, [chats.length, newest]);
   if (!n?.available) return null;
-  const w = n.whatsapp;
+  const chat = chats.length ? chats[turn % chats.length] : null;
+  const active = windows.some((w) => w.active && !w.minimized);
   return (
-    <button ref={ref} className={`card wa ${bump ? "bump" : ""}`} onClick={() => call.openNotif(n?.whatsapp.open || "5319275A.WhatsAppDesktop_cv1g1gvanyjgm!App", true)}
-      title="Open WhatsApp (right-click for recent messages)"
+    <button
+      ref={ref}
+      className={`card wa ${chat ? "" : "idle"} ${bump ? "bump" : ""} ${active ? "active" : ""}`}
+      onMouseEnter={onEnter}
+      onMouseLeave={onLeave}
+      onPointerDown={onPress}
+      onClick={() => {
+        hideNow();
+        if (windows.length) call.click(windows.map((w) => w.hwnd));
+        else call.openNotif(n.whatsapp.open || WHATSAPP_ID, true);
+      }}
+      title={windows.length ? undefined : "WhatsApp (right-click for recent messages)"}
     >
-      <ChatTile />
-      <div className="stat">
-        <span className="big">{count}</span>
-        <span className="t2">{count ? w.sender : "All caught up"}</span>
-      </div>
+      <span className="wa-face">
+        {chat?.image ? <img className="wa-who" src={chat.image} alt="" draggable={false} /> : <ChatTile />}
+        {n.whatsapp.count > 0 && <b className="wa-badge">{n.whatsapp.count > 99 ? "99+" : n.whatsapp.count}</b>}
+      </span>
+      {chat && (
+        <span className="wa-say" key={`${chat.sender}|${chat.at}`}>
+          <span className="wa-top">
+            <b>{chat.sender || "WhatsApp"}</b>
+            <em>{ago(chat.at, now)}</em>
+          </span>
+          <span className="t2">{chat.text || "New message"}</span>
+        </span>
+      )}
+      <span className="rundots" aria-hidden>
+        {windows.length > 0 && <i />}
+        {windows.length > 1 && <i />}
+      </span>
     </button>
   );
 }
@@ -392,7 +450,7 @@ export function StatusCluster({ c, s }: { c: Controls | null; s: SystemStats | n
       aria-label="Control Center"
       onClick={() => {
         leave(false);
-        openFlyout("control", ref.current, 372, 470);
+        openFlyout("control", ref.current, 372, 452);
       }}
       onWheel={onWheel}
       onMouseLeave={() => leave(true)}

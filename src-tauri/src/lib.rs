@@ -25,6 +25,9 @@ mod taskbar;
 mod tray;
 mod voice;
 mod voicematch;
+mod ear;
+mod intent;
+mod speech;
 mod weather;
 mod wifi;
 mod winwatch;
@@ -34,6 +37,7 @@ pub(crate) static APP: std::sync::OnceLock<AppHandle> = std::sync::OnceLock::new
 
 use config::Config;
 use serde_json::Value;
+use tauri::window::{Effect, EffectsBuilder};
 use tauri::{AppHandle, Emitter, Manager, RunEvent, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError, HWND};
 use windows::Win32::System::Threading::CreateMutexW;
@@ -396,6 +400,26 @@ fn dock_covered() -> bool {
     appbar::is_covered()
 }
 
+/// Opens Claude or Spotify: the app if it's here (its window, if it's open), else the website.
+#[tauri::command]
+fn open_known(name: String) {
+    let site = match name.as_str() {
+        "Claude" => "https://claude.ai",
+        "Spotify" => "https://open.spotify.com",
+        _ => return,
+    };
+    std::thread::spawn(move || {
+        let found = shell::apps_cached().into_iter().find(|a| a.name.eq_ignore_ascii_case(&name));
+        if found.as_ref().is_some_and(|a| winwatch::focus_app(&a.id)) {
+            return;
+        }
+        let _ = shell::run(move || match found {
+            Some(a) => shell::launch_app_id(&a.id),
+            None => shell::launch(site),
+        });
+    });
+}
+
 #[tauri::command]
 fn voice_hotkey() -> String {
     appbar::VOICE_KEY.lock().unwrap_or_else(|e| e.into_inner()).to_string()
@@ -464,6 +488,8 @@ pub(crate) fn open_welcome_window(app: &AppHandle) -> Res<()> {
         .inner_size(860.0, 620.0)
         .resizable(false)
         .center()
+        .transparent(true)
+        .effects(EffectsBuilder::new().effect(Effect::Acrylic).build())
         .theme(Some(tauri::Theme::Dark))
         .build()
         .map(|_| ())
@@ -483,6 +509,8 @@ pub(crate) async fn open_settings_window(app: &AppHandle) -> Res<()> {
         .inner_size(900.0, 640.0)
         .min_inner_size(760.0, 520.0)
         .center()
+        .transparent(true)
+        .effects(EffectsBuilder::new().effect(Effect::Acrylic).build())
         .theme(Some(tauri::Theme::Dark))
         .build()
         .map(|_| ())
@@ -574,6 +602,7 @@ pub fn run() {
             tray_click,
             tray_quit,
             claude_connect,
+            open_known,
             claude_refresh,
             event_add,
             event_remove,

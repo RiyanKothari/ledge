@@ -150,7 +150,18 @@ export function MediaPanel() {
   const t = useFrame(!!m?.playing);
   const [seek, setSeek] = useState<number | null>(null);
   const [outputs, setOutputs] = useState(false);
-  if (!m) return <p className="empty">Nothing is playing.</p>;
+  const spotify = (
+    <button
+      className="mp2-open"
+      onClick={() => {
+        call.openKnown("Spotify");
+        call.flyoutClose();
+      }}
+    >
+      Open Spotify
+    </button>
+  );
+  if (!m) return <div className="empty">Nothing is playing. {spotify}</div>;
   const pos = seek ?? nowPosition(m, t);
   const pct = m.durationMs ? (pos / m.durationMs) * 100 : 0;
   const out = c?.outputs.find((o) => o.default)?.name.replace(/\s*\(.*\)$/, "") ?? "This PC";
@@ -159,6 +170,7 @@ export function MediaPanel() {
       {m.art && <div className="mp2-bg" style={{ backgroundImage: `url("${m.art}")` }} />}
       <div className="mp2-top">
         <span>{appLabel(m.sourceApp)}</span>
+        {spotify}
         <button className={`mp2-icon ${outputs ? "on" : ""}`} title={`Playing on ${out}`} onClick={() => setOutputs(!outputs)}>
           <Cast />
         </button>
@@ -247,18 +259,38 @@ export function ClaudePanel() {
   const max = Math.max(...(c?.daily ?? [1]), 1);
   const days = (c?.daily ?? []).map((n, i, a) => ({ n, label: new Date(now - (a.length - 1 - i) * 86_400_000).toLocaleDateString([], { weekday: "narrow" }) }));
   const codex = ai?.codex;
+  const signedOut = !!cfg?.claudeWeb && !!plan?.error?.includes("Signed out");
+  // "~" marks what Ledge worked out itself.
+  const about = v?.source === "plan" ? "" : "~";
   return (
     <div className="cp">
       <div className="cp-head">
         <ClaudeTile size={38} />
         <div>
           <b>Claude</b>
-          <span className={`badge ${v && v.source !== "local" ? "ok" : ""}`}>
-            {v?.source === "plan" ? (v.via === "claude.ai" ? "Exact · claude.ai" : "Plan limits · live") : "Estimate · Claude Code only"}
+          <span className={`badge ${v?.source === "plan" ? "ok" : ""}`}>
+            {v?.source === "plan" ? (v.via === "claude.ai" ? "Exact · claude.ai" : "Plan limits · live") : "Estimate"}
           </span>
         </div>
         {v?.live && <span className="live-dot">LIVE</span>}
+        <button
+          className="pill ghost cp-open"
+          onClick={() => {
+            call.openKnown("Claude");
+            call.flyoutClose();
+          }}
+        >
+          Open Claude
+        </button>
       </div>
+      {signedOut && (
+        <div className="cp-connect">
+          <p>{plan?.error}. Until you sign in again, these numbers are only an estimate from Claude Code's logs.</p>
+          <button className="primary" onClick={() => call.claudeConnect()}>
+            Sign in to claude.ai
+          </button>
+        </div>
+      )}
       {!v ? (
         <p className="empty">No Claude Code activity in the last 15 days.</p>
       ) : (
@@ -266,11 +298,11 @@ export function ClaudePanel() {
           <div className="cp-row">
             <div className="cp-row-top">
               <span>Session · 5h</span>
-              <b>{v.source !== "local" ? `${Math.round(v.sessionPct)}%` : fmtTokens(c?.sessionTokens ?? 0)}</b>
+              <b>{v.source !== "local" ? `${about}${Math.round(v.sessionPct)}%` : fmtTokens(c?.sessionTokens ?? 0)}</b>
             </div>
-            <Bar pct={v.sessionPct} live={v.live} />
+            <Bar pct={v.sessionPct} live={v.live} tone={v.source === "local" ? "idle" : undefined} />
             <small>
-              {v.limited ? "Limit reached · " : ""}
+              {v.limited && !v.limitedWeek ? "Limit reached · " : ""}
               {v.resetsAt && v.resetsAt > now ? `Resets in ${fmtSpan(v.resetsAt - now, true)}` : "No active window"}
               {v.source === "local"
                 ? ` · ${Math.round(v.sessionPct)}% of your busiest 5h`
@@ -282,10 +314,11 @@ export function ClaudePanel() {
           <div className="cp-row">
             <div className="cp-row-top">
               <span>Weekly</span>
-              <b>{v.weekExact ? `${Math.round(v.weekPct)}%` : fmtTokens(c?.weekTokens ?? 0)}</b>
+              <b>{v.weekExact ? `${about}${Math.round(v.weekPct)}%` : fmtTokens(c?.weekTokens ?? 0)}</b>
             </div>
-            <Bar pct={v.weekPct} tone="blue" />
+            <Bar pct={v.weekPct} tone={v.weekExact ? "blue" : "idle"} />
             <small>
+              {v.limitedWeek ? "Limit reached · " : ""}
               {v.weekResetsAt && v.weekResetsAt > now
                 ? `Resets ${new Date(v.weekResetsAt).toLocaleDateString([], { weekday: "short", hour: "numeric", minute: "2-digit" })}`
                 : `${Math.round(v.weekPct)}% of your busiest 7 days`}
@@ -317,7 +350,7 @@ export function ClaudePanel() {
         </p>
       )}
       {v?.source === "local" && (
-        <p className="hint">Percentages appear after the first time Claude tells you a limit was reached; until then bars compare with your busiest windows.</p>
+        <p className="hint">Claude Code's logs don't say how much of your limit is left. Until claude.ai is connected, the grey bars only compare with your busiest windows.</p>
       )}
       {cfg && !cfg.claudeWeb && (
         <div className="cp-connect">
@@ -330,15 +363,15 @@ export function ClaudePanel() {
           </button>
         </div>
       )}
-      {cfg?.claudeWeb && (
+      {cfg?.claudeWeb && !signedOut && (
         <p className="hint">
           {plan?.error
             ? plan.error
             : plan?.fetchedAt
               ? `Exact numbers from claude.ai · updated ${fmtAgo(plan.fetchedAt, now)}`
               : "Reading your usage from claude.ai…"}{" "}
-          <button className="link" onClick={() => (plan?.error?.includes("Signed out") ? call.claudeConnect() : call.claudeRefresh())}>
-            {plan?.error?.includes("Signed out") ? "Sign in again" : "Refresh"}
+          <button className="link" onClick={() => call.claudeRefresh()}>
+            Refresh
           </button>
         </p>
       )}
