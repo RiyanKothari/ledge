@@ -1,10 +1,11 @@
 import { listen } from "@tauri-apps/api/event";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { call, useAccent, useAppearance, useChannel, useConfig, type FlyoutKind, type NowPlaying } from "../ipc";
+import { BatteryPanel } from "./BatteryPanel";
 import { CalendarPanel } from "./CalendarPanel";
 import { CenterPanel } from "./CenterPanel";
 import { ControlCenter } from "./ControlCenter";
-import { ClaudePanel, Launcher, MediaPanel, PhonePanel, PortfolioPanel, SystemPanel, WhatsAppPanel } from "./Panels";
+import { ChatGptPanel, ClaudePanel, Launcher, MediaPanel, PhonePanel, PortfolioPanel, SystemPanel, WhatsAppPanel } from "./Panels";
 
 /** The single glass panel window. Rust positions it; we fill it and fit its height. */
 export default function Flyout() {
@@ -54,12 +55,14 @@ export default function Flyout() {
     center: <CenterPanel />,
     media: <MediaPanel />,
     claude: <ClaudePanel />,
+    chatgpt: <ChatGptPanel />,
     portfolio: <PortfolioPanel />,
     whatsapp: <WhatsAppPanel />,
     system: <SystemPanel />,
     launcher: <Launcher />,
     phone: <PhonePanel />,
     calendar: <CalendarPanel />,
+    battery: <BatteryPanel />,
   }[open.kind];
   return (
     <>

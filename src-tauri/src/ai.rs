@@ -9,7 +9,7 @@
 //!   `rate_limits` (percent used, window length, reset time) from the server.
 
 use crate::hub;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Seek, SeekFrom};
@@ -99,7 +99,7 @@ pub struct ClaudeUsage {
     pub limited_kind: Option<String>,
 }
 
-#[derive(Serialize, Clone, PartialEq, Default, Debug)]
+#[derive(Serialize, Deserialize, Clone, PartialEq, Default, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct LimitWindow {
     pub used_percent: f64,
@@ -107,7 +107,7 @@ pub struct LimitWindow {
     pub resets_at: Option<i64>,
 }
 
-#[derive(Serialize, Clone, PartialEq, Default, Debug)]
+#[derive(Serialize, Deserialize, Clone, PartialEq, Default, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct CodexUsage {
     pub available: bool,

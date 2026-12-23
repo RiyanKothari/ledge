@@ -5,7 +5,9 @@ compile_error!("Ledge replaces the Windows taskbar and only builds on Windows.")
 
 mod ai;
 mod appbar;
+mod battery;
 mod calendar;
+mod chatgpt;
 mod claude_web;
 mod config;
 mod controls;
@@ -16,6 +18,7 @@ mod keys;
 mod levels;
 mod media;
 mod notify;
+mod panels;
 mod phone;
 mod portfolio;
 mod preview;
@@ -29,6 +32,7 @@ mod ear;
 mod intent;
 mod speech;
 mod weather;
+mod webusage;
 mod wifi;
 mod winwatch;
 
@@ -224,6 +228,56 @@ async fn wifi_forget(ssid: String) -> Res<bool> {
     blocking(move || wifi::forget(&ssid)).await
 }
 
+/// Every network this PC remembers, in Windows' order.
+#[tauri::command]
+async fn wifi_saved() -> Res<Vec<String>> {
+    blocking(wifi::saved).await
+}
+
+/// Sets the preferred networks, favourite first, in Windows and in Ledge.
+#[tauri::command]
+async fn wifi_prefer(app: AppHandle, list: Vec<String>) -> Res<Config> {
+    let cfg = blocking(move || {
+        wifi::set_preferred(&list)?;
+        config::update(|c| c.preferred_wifi = list)
+    })
+    .await??;
+    let _ = app.emit("config", &cfg);
+    Ok(cfg)
+}
+
+/// Refreshes the panels now, and once more when a slow change (HDR, the hotspot) has settled.
+fn settle() {
+    hub::wake();
+    std::thread::spawn(|| {
+        std::thread::sleep(std::time::Duration::from_millis(1500));
+        hub::wake();
+    });
+}
+
+/// The battery panel's settings (see battery.rs).
+#[tauri::command]
+async fn battery_set(what: String, value: String) -> Res<()> {
+    let r = blocking(move || battery::set(&what, &value)).await?;
+    hub::wake();
+    r
+}
+
+/// A setting only some PCs have (see panels.rs).
+#[tauri::command]
+async fn panel_set(what: String, value: String) -> Res<()> {
+    let r = blocking(move || panels::set(&what, &value)).await?;
+    settle();
+    r
+}
+
+#[tauri::command]
+async fn screen_set(id: String, what: String, value: String) -> Res<()> {
+    let r = blocking(move || panels::set_screen(&id, &what, &value)).await?;
+    settle();
+    r
+}
+
 #[tauri::command]
 async fn bt_audio(name: String, connect: bool) -> Res<()> {
     let r = blocking(move || controls::bt_audio(&name, connect)).await?;
@@ -311,6 +365,11 @@ fn notif_dismiss(id: Option<i64>) {
 }
 
 #[tauri::command]
+async fn notif_apps() -> Res<Vec<notify::NotifApp>> {
+    blocking(notify::apps).await
+}
+
+#[tauri::command]
 async fn notif_open(aumid: String, whatsapp: Option<bool>) -> Res<bool> {
     // WhatsApp mirrored from the phone opens WhatsApp Desktop when it's installed.
     let aumid = if whatsapp.unwrap_or(false) && notify::whatsapp_installed() { notify::WHATSAPP_APP.to_string() } else { aumid };
@@ -364,6 +423,16 @@ fn claude_refresh(app: AppHandle) {
 }
 
 #[tauri::command]
+async fn chatgpt_connect(app: AppHandle) -> Res<()> {
+    chatgpt::connect(&app)
+}
+
+#[tauri::command]
+fn chatgpt_refresh(app: AppHandle) {
+    chatgpt::refresh_now(&app);
+}
+
+#[tauri::command]
 fn event_add(event: calendar::LocalEvent) -> Res<()> {
     calendar::add_local(event)
 }
@@ -400,11 +469,12 @@ fn dock_covered() -> bool {
     appbar::is_covered()
 }
 
-/// Opens Claude or Spotify: the app if it's here (its window, if it's open), else the website.
+/// Opens Claude, ChatGPT or Spotify: the app if it's here (its window, if it's open), else the website.
 #[tauri::command]
 fn open_known(name: String) {
     let site = match name.as_str() {
         "Claude" => "https://claude.ai",
+        "ChatGPT" => "https://chatgpt.com",
         "Spotify" => "https://open.spotify.com",
         _ => return,
     };
@@ -582,6 +652,11 @@ pub fn run() {
             wifi_connect,
             wifi_disconnect,
             wifi_forget,
+            wifi_saved,
+            wifi_prefer,
+            panel_set,
+            battery_set,
+            screen_set,
             bt_audio,
             set_brightness,
             set_output,
@@ -598,12 +673,15 @@ pub fn run() {
             toast_show,
             notif_dismiss,
             notif_open,
+            notif_apps,
             taskbar_peek,
             tray_click,
             tray_quit,
             claude_connect,
             open_known,
             claude_refresh,
+            chatgpt_connect,
+            chatgpt_refresh,
             event_add,
             event_remove,
             dock_peek,
@@ -649,6 +727,9 @@ pub fn run() {
             media::spawn(h.clone());
             ai::spawn(h.clone());
             controls::spawn(h.clone());
+            panels::spawn(h.clone());
+            battery::spawn(h.clone());
+            wifi::spawn_watch();
             notify::spawn(h.clone());
             portfolio::spawn(h.clone());
             phone::spawn(h.clone());
@@ -666,6 +747,7 @@ pub fn run() {
                 });
             }
             tauri::async_runtime::spawn(claude_web::run(h.clone()));
+            tauri::async_runtime::spawn(chatgpt::run(h.clone()));
             tauri::async_runtime::spawn(ai::plan_loop(h.clone()));
             tauri::async_runtime::spawn(weather::run(h.clone()));
             tauri::async_runtime::spawn(calendar::run(h));

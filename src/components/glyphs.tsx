@@ -142,6 +142,20 @@ export const Gamepad = (p: P) => (
     <path d="M17.3 5H6.7a4 4 0 0 0-4 3.6L2 15a3 3 0 0 0 5.4 1.8L9 15h6l1.6 1.8A3 3 0 0 0 22 15l-.7-6.4a4 4 0 0 0-4-3.6Z" />
   </S>
 );
+export const Star = (p: P) => <S {...p}><path className="star-body" d="m12 3 2.7 5.8 6.3.8-4.6 4.4 1.2 6.3L12 17.2l-5.6 3.1 1.2-6.3L3 9.6l6.3-.8L12 3Z" /></S>;
+export const Pencil = (p: P) => <S {...p}><path d="M4 20l1-4.5L16.5 4a2 2 0 0 1 2.9 0l.6.6a2 2 0 0 1 0 2.9L8.5 19 4 20ZM14.5 6 18 9.5" /></S>;
+export const Gauge = (p: P) => <S {...p}><path d="M4.5 18.5a9 9 0 1 1 15 0" /><path d="m12 14 4-5" /><circle cx="12" cy="14" r="1.2" fill="currentColor" /></S>;
+export const Hotspot = (p: P) => <S {...p}><circle cx="12" cy="13" r="1.6" fill="currentColor" /><path d="M8.5 16.5a5 5 0 1 1 7 0M5.5 19.5a9.2 9.2 0 1 1 13 0" /></S>;
+export const Contrast = (p: P) => <S {...p}><circle cx="12" cy="12" r="8.5" /><path d="M12 3.5a8.5 8.5 0 0 1 0 17Z" fill="currentColor" /></S>;
+export const Cast = (p: P) => <S {...p}><path d="M3 9V7a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2h-5" /><path d="M3 13a6 6 0 0 1 6 6M3 17a2 2 0 0 1 2 2" /></S>;
+export const Project = (p: P) => <S {...p}><rect x="2.5" y="4" width="13" height="10" rx="2" /><path d="M18.5 9H20a1.5 1.5 0 0 1 1.5 1.5v8A1.5 1.5 0 0 1 20 20h-9a1.5 1.5 0 0 1-1.5-1.5V17" /></S>;
+export const Captions = (p: P) => <S {...p}><rect x="2.5" y="5" width="19" height="14" rx="3" /><path d="M6.5 14.5h5M14.5 14.5h3M6.5 10.5h2.5M12 10.5h5.5" /></S>;
+export const Keyboard = (p: P) => <S {...p}><rect x="2" y="6" width="20" height="12" rx="2.5" /><path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M8 14h8" /></S>;
+export const Camera = (p: P) => <S {...p}><rect x="2.5" y="6" width="13" height="12" rx="3" /><path d="m15.5 11 6-3.5v9l-6-3.5" /></S>;
+export const Shield = (p: P) => <S {...p}><path d="M12 3 5 5.8V11c0 4.6 2.9 8.2 7 10 4.1-1.800 7-5.400 7-10V5.800L12 3Z" /></S>;
+export const Rotate = (p: P) => <S {...p}><path d="M20 11a8 8 0 1 0-2.300 6.300M20 5v6h-6" /></S>;
+/** A screen with a light sweep across it. */
+export const Bars = (p: P) => <S {...p}><rect x="3" y="4.500" width="18" height="12" rx="2.500" /><path d="M8.500 20.500h7M8 13l3.500-5M13 13l3.500-5" /></S>;
 export const Device = (p: P) => <S {...p}><rect x="3" y="5" width="18" height="12" rx="2" /><path d="M8 21h8M12 17v4" /></S>;
 export const Cpu = (p: P) => (
   <S {...p}>

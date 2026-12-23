@@ -1,14 +1,14 @@
 # Ledge
 
 A floating glass dock that replaces the Windows 11 taskbar — and every Windows flyout it used to open. Your apps, live
-widgets (music with lyrics, calendar, battery, notifications, weather, Claude usage…), Ledge's own Control Center,
+widgets (music with lyrics, calendar, battery, notifications, weather, Claude and ChatGPT usage…), Ledge's own Control Center,
 window previews, a calendar, and voice commands ("Hey Ledge, open WhatsApp").
 
 ## Install it (2 minutes)
 
 **You need:** Windows 11, 64-bit.
 
-1. **Download** `Ledge_0.11.0_x64-setup.exe` from the [latest release](https://github.com/RiyanKothari/ledge/releases/latest)
+1. **Download** `Ledge_0.12.0_x64-setup.exe` from the [latest release](https://github.com/RiyanKothari/ledge/releases/latest)
    (under *Assets*).
 2. **Run it.** The installer isn't code-signed yet, so Windows may show *"Windows protected your PC"* — click
    **More info → Run anyway**. It installs just for you (no admin needed) in a few seconds.
@@ -40,7 +40,7 @@ window previews, a calendar, and voice commands ("Hey Ledge, open WhatsApp").
 | Press **Win + 1** to **Win + 9** | That app on the dock, counted from the left. Add **Shift** for a new window |
 | Hover **Wi-Fi**, **Bluetooth** or **volume** | The network you're on, connected devices and their battery, or the volume |
 | Click the **clock** | Notifications, calendar (⤢ for the full month), apps running in the background |
-| Click **Wi-Fi / volume** | Control Center: Wi-Fi, Bluetooth, brightness, sound, Do not disturb |
+| Click **Wi-Fi / volume** | Control Center: Wi-Fi, Bluetooth, brightness, sound, display, and whatever quick settings your PC has |
 | Hover an open app | Previews of its windows — click one to switch |
 | Drag apps or widgets | Reorder them. **Right-click a widget** to hide or move it |
 | Press **Ctrl + Alt + L** or the 🎤, or say **"Hey Ledge"** | Voice: "open Chrome", "pause", "next song", "volume 40", "show my calendar" |
@@ -59,6 +59,21 @@ Settings (right-click the dock → Ledge settings) can show the welcome tour aga
 ### Found a bug?
 
 Open an issue on this repo (what you did, what happened, a screenshot if you can) or tell Riyan.
+
+## What's new in 0.12
+
+- **A Control Center that fits your PC.** Ledge asks Windows what this PC can do and shows only that: power mode, mobile
+  hotspot, cast, project, live captions, keyboard language, camera effects, VPN, and your PC maker's own apps (Lenovo
+  Vantage, MyASUS, Dolby, NVIDIA, AMD and others). Press the pencil to choose which tiles stay.
+- **Display panel**: refresh rate, HDR, automatic colour and your screen's colour profiles, for each screen you have.
+- **ChatGPT usage widget**: your plan's Codex and agent limits. Sign in to chatgpt.com once, in a Ledge window, for live
+  numbers. (ChatGPT doesn't publish a count for ordinary chats.)
+- **Preferred Wi-Fi**: star the networks you like and put them in order. Windows joins them first, even when Ledge isn't
+  running; Ledge can also switch when one comes into range (off by default).
+- **Battery panel**: click the battery ring for your laptop's and phone's battery, time left and battery health, plus
+  energy saver, screen-off and sleep times. On Lenovo IdeaPad, Yoga and Legion laptops it also sets how far to charge
+  (about 80 %, 100 %, or 100 % fast); on others it opens the maker's app.
+- **Notifications, app by app**: banners, quiet or off, in Settings → Notifications. Includes apps mirrored from your phone.
 
 ## What's new in 0.11
 
@@ -220,6 +235,7 @@ Ledge" and your voice samples are handled on your PC. Ledge contacts only these 
 | [Open-Meteo](https://open-meteo.com/en/terms) | You've typed a city for the weather | The city, then its coordinates |
 | Your calendar links | You've added an iCal link | A request to that link |
 | [claude.ai](https://www.anthropic.com/legal/privacy) | You've connected Claude | A short-lived hidden page asks for your usage. The session stays in Ledge's own web view profile; Ledge never sees your password |
+| [chatgpt.com](https://openai.com/policies/privacy-policy/) | You've connected ChatGPT | A short-lived hidden page asks for your plan's limits. The session stays in Ledge's own web view profile; Ledge never sees your password or the page's access token |
 | Google, claude.ai or Spotify | You say "search for…", "ask Claude…" or "play…" | The words you asked for, opened in your browser or in Spotify |
 | [api.anthropic.com](https://www.anthropic.com/legal/privacy) | You've turned on **Live Claude plan limits** (off by default) | The sign-in Claude Code already saved. Ledge never stores, refreshes or sends it anywhere else |
 

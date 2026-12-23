@@ -28,6 +28,7 @@ export type Widgets = {
   banners: boolean;
   phone: boolean;
   battery: boolean;
+  chatgpt: boolean;
 };
 
 export type Config = {
@@ -50,6 +51,12 @@ export type Config = {
   dnd: boolean;
   bannerSeconds: number;
   claudeWeb: boolean;
+  chatgptWeb: boolean;
+  preferredWifi: string[];
+  wifiAutoSwitch: boolean;
+  /** By app name in lower case; an app that isn't here is on. */
+  notifApps: Record<string, "quiet" | "off">;
+  controlHidden: string[];
   appearance: Appearance;
   trayOrder: string[];
   wakeWord: boolean;
@@ -89,14 +96,31 @@ export function frostColor(a: Appearance | undefined): number {
 export type TrayIcon = { id: string; tip: string; icon: string; exe: string; closable: boolean };
 
 export type DeviceBattery = { name: string; level: number };
+/** The laptop's battery beyond its percentage, and the settings the PC has for it. */
+export type BatteryInfo = {
+  status: "charging" | "discharging" | "idle";
+  watts: number | null;
+  minutes: number | null;
+  health: number | null;
+  /** null: Ledge can't set a charge limit on this laptop. */
+  charge: "full" | "limit" | "rapid" | null;
+  canRapid: boolean;
+  /** Percent; 0 = never. */
+  saverAt: number | null;
+  /** Minutes on battery; 0 = never. */
+  screenOff: number | null;
+  sleep: number | null;
+};
+
 export type PhoneState = { batteries: DeviceBattery[]; wallpaper: string | null };
 
 /** Every dock item, in the default left-to-right order. */
-export const DOCK_ITEMS = ["claude", "apps", "media", "event", "whatsapp", "phone", "portfolio", "system", "battery", "status", "clock"] as const;
+export const DOCK_ITEMS = ["claude", "chatgpt", "apps", "media", "event", "whatsapp", "phone", "portfolio", "system", "battery", "status", "clock"] as const;
 export type DockItem = (typeof DOCK_ITEMS)[number];
 
 export const DOCK_LABELS: Record<DockItem, string> = {
   claude: "Claude usage",
+  chatgpt: "ChatGPT usage",
   apps: "Apps",
   media: "Now playing",
   event: "Next event",
@@ -187,6 +211,18 @@ export type AiUsage = {
   };
 };
 
+export type ChatGpt = {
+  connected: boolean;
+  installed: boolean;
+  /** "chatgpt.com", "codex" (its last log on this PC), or "" when there's nothing to show. */
+  via: string;
+  plan: string;
+  windows: LimitWindow[];
+  extra: { name: string; window: LimitWindow }[];
+  asOf: number | null;
+  error: string | null;
+};
+
 export type PlanWindow = { usedPercent: number; resetsAt: number | null };
 export type PlanLimits = {
   enabled: boolean;
@@ -213,6 +249,35 @@ export type CalKind = "event" | "allday" | "renewal" | "payout" | "due" | "limit
 export type CalEvent = { title: string; start: number; end: number; allDay: boolean; kind: CalKind; localId: string | null };
 export type CalendarState = { configured: boolean; events: CalEvent[]; month: CalEvent[]; error: string | null };
 export type LocalEvent = { id: string; title: string; start: number; end: number; allDay: boolean; kind: string; repeat: string };
+
+export type PanelScreen = {
+  id: string;
+  name: string;
+  builtIn: boolean;
+  rate: number;
+  rates: number[];
+  /** null: this screen can't. */
+  hdr: boolean | null;
+  autoColour: boolean | null;
+  profile: string | null;
+  profiles: { id: string; name: string }[];
+};
+/** What this PC has beyond the basics, as Windows reports it. */
+export type PanelInfo = {
+  screens: PanelScreen[];
+  powerMode: "efficient" | "balanced" | "performance" | null;
+  hotspot: boolean | null;
+  dark: boolean;
+  captions: boolean | null;
+  keyboard: string | null;
+  cast: boolean;
+  vpn: boolean;
+  cameraEffects: boolean;
+  rotation: boolean;
+  apps: AppEntry[];
+};
+
+export type NotifApp = { key: string; name: string; aumid: string; phone: boolean; offInWindows: boolean; at: number };
 
 export type WifiNow = { present: boolean; connected: boolean; ssid: string; signal: number };
 export type Network = { ssid: string; signal: number; secure: boolean; saved: boolean; connected: boolean; auth: string };
@@ -290,7 +355,7 @@ export type Geometry = {
 
 export type AppEntry = { name: string; id: string };
 
-export type FlyoutKind = "control" | "center" | "media" | "claude" | "portfolio" | "whatsapp" | "system" | "launcher" | "phone" | "calendar";
+export type FlyoutKind = "control" | "center" | "media" | "claude" | "chatgpt" | "portfolio" | "whatsapp" | "system" | "launcher" | "phone" | "calendar" | "battery";
 
 // ---------- hooks ----------
 
@@ -469,6 +534,8 @@ export const call = {
   trayQuit: (id: string) => invoke("tray_quit", { id }),
   claudeConnect: () => invoke("claude_connect"),
   claudeRefresh: () => invoke("claude_refresh"),
+  chatgptConnect: () => invoke("chatgpt_connect"),
+  chatgptRefresh: () => invoke("chatgpt_refresh"),
   eventAdd: (event: LocalEvent) => invoke("event_add", { event }),
   eventRemove: (id: string) => invoke("event_remove", { id }),
   dockPeek: () => invoke("dock_peek"),
@@ -491,6 +558,12 @@ export const call = {
   wifiConnect: (ssid: string, password?: string) => invoke("wifi_connect", { ssid, password: password ?? null }),
   wifiDisconnect: () => invoke("wifi_disconnect"),
   wifiForget: (ssid: string) => invoke("wifi_forget", { ssid }),
+  wifiSaved: () => invoke<string[]>("wifi_saved"),
+  wifiPrefer: (list: string[]) => invoke<Config>("wifi_prefer", { list }),
+  panelSet: (what: string, value: string) => invoke("panel_set", { what, value }),
+  screenSet: (id: string, what: "rate" | "hdr" | "auto-colour" | "profile", value: string) => invoke("screen_set", { id, what, value }),
+  batterySet: (what: string, value: string) => invoke("battery_set", { what, value }),
+  notifApps: () => invoke<NotifApp[]>("notif_apps"),
   btAudio: (name: string, connect: boolean) => invoke("bt_audio", { name, connect }),
   brightness: (pct: number) => invoke("set_brightness", { pct: Math.round(pct) }),
   output: (id: string) => invoke("set_output", { id }),
@@ -501,7 +574,7 @@ export const call = {
   toast: (show: boolean, height?: number) => invoke("toast_show", { show, height: height ?? null }),
   dismiss: (id: number | null) => invoke("notif_dismiss", { id }),
   /** The app if it's installed (its window, if it's open), else its website. */
-  openKnown: (name: "Claude" | "Spotify") => invoke("open_known", { name }),
+  openKnown: (name: "Claude" | "ChatGPT" | "Spotify") => invoke("open_known", { name }),
   openNotif: (aumid: string, whatsapp = false) => invoke("notif_open", { aumid, whatsapp }),
   apps: () => invoke<AppEntry[]>("apps_list"),
   hold: (on: boolean) => invoke("dock_hold", { on }),
@@ -532,6 +605,15 @@ export function throttled<T>(fn: (v: T) => Promise<unknown>) {
 }
 
 // ---------- formatting ----------
+
+/** "5h", "Week", "3 days": how long a usage window lasts. */
+export function windowLabel(minutes: number, long = false): string {
+  if (Math.abs(minutes - 10080) < 60) return long ? "Weekly" : "Week";
+  if (minutes >= 40000) return long ? "Monthly" : "Month";
+  if (minutes >= 1440) return `${Math.round(minutes / 1440)}${long ? " days" : "d"}`;
+  if (minutes >= 60) return long ? `Session · ${Math.round(minutes / 60)}h` : `${Math.round(minutes / 60)}h`;
+  return minutes ? `${minutes}m` : "Limit";
+}
 
 /** "SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify" -> "Spotify"; "chrome.exe" -> "Chrome". */
 export function appLabel(id: string): string {
@@ -575,6 +657,12 @@ export function fmtAgo(t: number, now: number): string {
   if (s < 3600) return `${Math.round(s / 60)}m`;
   if (s < 86400) return `${Math.round(s / 3600)}h`;
   return new Date(t).toLocaleDateString([], { day: "numeric", month: "short" });
+}
+
+/** "just now", "5m ago", "3 Sep". */
+export function agoWords(t: number, now = Date.now()): string {
+  const s = fmtAgo(t, now);
+  return s === "now" ? "just now" : /^\d+[mh]$/.test(s) ? `${s} ago` : s;
 }
 
 export function fmtClock(ms: number): string {

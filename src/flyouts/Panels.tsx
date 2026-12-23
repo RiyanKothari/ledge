@@ -3,6 +3,7 @@ import { currentLine, useLyrics } from "../lyrics";
 import { Bar, batteryOf, claudeView, connectedPhone, nowPosition, Ring } from "../components/DockWidgets";
 import { ChatTile, ClaudeTile, CodexTile, Cpu, Down, FundTile, Next, Pause, Play, Prev, Search, Up } from "../components/glyphs";
 import {
+  agoWords,
   appLabel,
   call,
   fmtAgo,
@@ -18,8 +19,10 @@ import {
   useFrame,
   useIcon,
   useNow,
+  windowLabel,
   type AiUsage,
   type AppEntry,
+  type ChatGpt,
   type Controls,
   type NotifCenter,
   type NowPlaying,
@@ -258,7 +261,6 @@ export function ClaudePanel() {
   const c = ai?.claude;
   const max = Math.max(...(c?.daily ?? [1]), 1);
   const days = (c?.daily ?? []).map((n, i, a) => ({ n, label: new Date(now - (a.length - 1 - i) * 86_400_000).toLocaleDateString([], { weekday: "narrow" }) }));
-  const codex = ai?.codex;
   const signedOut = !!cfg?.claudeWeb && !!plan?.error?.includes("Signed out");
   // "~" marks what Ledge worked out itself.
   const about = v?.source === "plan" ? "" : "~";
@@ -375,13 +377,91 @@ export function ClaudePanel() {
           </button>
         </p>
       )}
-      {codex?.available && codex.primary && Date.now() - codex.asOf < 14 * 86_400_000 && (
-        <div className="cp-codex">
-          <CodexTile size={26} />
-          <span>Codex · {codex.planType ?? "ChatGPT"}</span>
-          <b>{Math.round(codex.primary.usedPercent)}%</b>
+    </div>
+  );
+}
+
+// ---------- ChatGPT ----------
+
+export function ChatGptPanel() {
+  const g = useChannel<ChatGpt>("chatgpt");
+  const now = useNow(1000);
+  const signedOut = !!g?.connected && !!g.error?.includes("Signed out");
+  const exact = g?.via === "chatgpt.com";
+  const reset = (at: number | null) =>
+    !at || at <= now
+      ? "Not started"
+      : at - now < 86_400_000
+        ? `Resets in ${fmtSpan(at - now, true)}`
+        : `Resets ${new Date(at).toLocaleDateString([], { weekday: "short", hour: "numeric", minute: "2-digit" })}`;
+  return (
+    <div className="cp">
+      <div className="cp-head">
+        <CodexTile size={38} />
+        <div>
+          <b>ChatGPT{g?.plan ? ` ${g.plan[0].toUpperCase()}${g.plan.slice(1)}` : ""}</b>
+          {g?.via && <span className={`badge ${exact ? "ok" : ""}`}>{exact ? "Exact · chatgpt.com" : "Last Codex session"}</span>}
+        </div>
+        <button
+          className="pill ghost cp-open"
+          onClick={() => {
+            call.openKnown("ChatGPT");
+            call.flyoutClose();
+          }}
+        >
+          Open ChatGPT
+        </button>
+      </div>
+      {g?.windows.map((w, i) => (
+        <div className="cp-row" key={i}>
+          <div className="cp-row-top">
+            <span>{windowLabel(w.windowMinutes, true)}</span>
+            <b>{Math.round(w.usedPercent)}%</b>
+          </div>
+          <Bar pct={w.usedPercent} tone={!exact ? "idle" : i ? "blue" : undefined} />
+          <small>
+            {w.usedPercent >= 100 ? "Limit reached · " : ""}
+            {reset(w.resetsAt)}
+          </small>
+        </div>
+      ))}
+      {!!g?.extra.length && (
+        <div className="cp-extra">
+          {g.extra.map((e) => (
+            <div key={e.name}>
+              <span>{e.name}</span>
+              <b>{Math.round(e.window.usedPercent)}%</b>
+            </div>
+          ))}
         </div>
       )}
+      {exact && !g?.windows.length && <p className="empty">This plan has no limits to show.</p>}
+      {g && (!g.connected || signedOut) && (
+        <div className="cp-connect neutral">
+          <p>
+            {signedOut
+              ? "chatgpt.com signed you out."
+              : g.via
+                ? "These numbers are from your last Codex session on this PC."
+                : "See how much of your plan is left."}{" "}
+            Sign in to chatgpt.com once, in a Ledge window, for live numbers. Ledge never sees your password.
+          </p>
+          <button className="primary" onClick={() => call.chatgptConnect()}>
+            Sign in to chatgpt.com
+          </button>
+        </div>
+      )}
+      <p className="hint">
+        {g?.connected && !signedOut && (
+          <>
+            {g.error ?? (exact && g.asOf ? `Updated ${agoWords(g.asOf, now)}.` : "Reading your usage from chatgpt.com…")}{" "}
+            <button className="link" onClick={() => call.chatgptRefresh()}>
+              Refresh
+            </button>{" "}
+          </>
+        )}
+        These are your plan's Codex and agent limits. ChatGPT doesn't publish a count for ordinary chats.
+      </p>
     </div>
   );
 }

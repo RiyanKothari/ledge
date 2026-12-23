@@ -20,7 +20,7 @@ use windows::Win32::System::Com::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput, VIRTUAL_KEY, VK_A,
-    VK_CONTROL, VK_D, VK_ESCAPE, VK_LWIN, VK_N, VK_S, VK_SHIFT,
+    VK_CONTROL, VK_D, VK_ESCAPE, VK_K, VK_LWIN, VK_N, VK_P, VK_S, VK_SHIFT, VK_SPACE,
 };
 use windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore;
 use windows::Win32::UI::Shell::{
@@ -435,6 +435,9 @@ pub fn shell_action(action: &str) -> bool {
         "quickSettings" => chord(&[VK_LWIN, VK_A]),
         "notifications" => chord(&[VK_LWIN, VK_N]),
         "desktop" => chord(&[VK_LWIN, VK_D]),
+        "project" => chord(&[VK_LWIN, VK_P]),
+        "cast" => chord(&[VK_LWIN, VK_K]),
+        "keyboard" => chord(&[VK_LWIN, VK_SPACE]),
         "taskManager" => chord(&[VK_CONTROL, VK_SHIFT, VK_ESCAPE]),
         _ => return false,
     }
@@ -461,7 +464,7 @@ pub fn display_name(parse_name: &str) -> Option<String> {
     }
 }
 
-#[derive(serde::Serialize, Clone)]
+#[derive(serde::Serialize, Clone, PartialEq, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct AppEntry {
     pub name: String,

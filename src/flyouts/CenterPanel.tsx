@@ -261,7 +261,12 @@ export function CenterPanel() {
 
       <Section
         title={`Notifications${items.length ? ` · ${items.length}` : ""}`}
-        action={items.length > 0 && <button className="link" onClick={() => call.dismiss(null)}>Clear all</button>}
+        action={
+          <span className="fsec-acts">
+            <button className="link" onClick={() => call.openSettings("notifications")}>Choose apps</button>
+            {items.length > 0 && <button className="link" onClick={() => call.dismiss(null)}>Clear all</button>}
+          </span>
+        }
       >
         {!n?.available ? (
           <p className="empty">Notifications aren't readable on this PC.</p>

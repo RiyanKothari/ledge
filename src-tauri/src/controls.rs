@@ -352,10 +352,54 @@ fn power_status() -> (bool, bool) {
     (s.SystemStatusFlag == 1, s.ACLineStatus == 0)
 }
 
+fn saver_file() -> std::path::PathBuf {
+    crate::config::dir().join("energy-saver-threshold.txt")
+}
+
+fn saver_kept() -> Option<u32> {
+    std::fs::read_to_string(saver_file()).ok()?.trim().parse().ok()
+}
+
+/// The level at which energy saver turns on by itself (0 = never): the user's
+/// own, even while Ledge holds it at 100 % to keep energy saver on.
+pub fn saver_at() -> Option<u32> {
+    if let Some(v) = saver_kept() {
+        return Some(v);
+    }
+    unsafe {
+        let mut scheme: *mut GUID = std::ptr::null_mut();
+        if PowerGetActiveScheme(None, &mut scheme).is_err() || scheme.is_null() {
+            return None;
+        }
+        let mut v = 0u32;
+        let r = PowerReadDCValueIndex(None, Some(scheme), Some(&ENERGY_SAVER_SUBGROUP), Some(&ENERGY_SAVER_THRESHOLD), &mut v);
+        let _ = LocalFree(Some(HLOCAL(scheme as *mut c_void)));
+        (r == 0).then_some(v)
+    }
+}
+
+pub fn set_saver_at(percent: u32) -> Result<(), String> {
+    let percent = percent.min(90);
+    if saver_kept().is_some() {
+        // Energy saver is held on: this is what it goes back to.
+        return std::fs::write(saver_file(), percent.to_string()).map_err(|e| e.to_string());
+    }
+    unsafe {
+        let mut scheme: *mut GUID = std::ptr::null_mut();
+        if PowerGetActiveScheme(None, &mut scheme).is_err() || scheme.is_null() {
+            return Err("No active power plan".into());
+        }
+        let r = PowerWriteDCValueIndex(None, scheme, Some(&ENERGY_SAVER_SUBGROUP), Some(&ENERGY_SAVER_THRESHOLD), percent);
+        let _ = PowerSetActiveScheme(None, Some(scheme));
+        let _ = LocalFree(Some(HLOCAL(scheme as *mut c_void)));
+        if r != 0 { Err(format!("Windows refused ({r})")) } else { Ok(()) }
+    }
+}
+
 /// Energy saver turns on at a battery threshold; 100 % means "now".
 /// The user's own threshold is saved first and put back when it's turned off.
 pub fn set_energy_saver(on: bool) -> Result<(), String> {
-    let saved = crate::config::dir().join("energy-saver-threshold.txt");
+    let saved = saver_file();
     unsafe {
         let mut scheme: *mut GUID = std::ptr::null_mut();
         if PowerGetActiveScheme(None, &mut scheme).is_err() || scheme.is_null() {

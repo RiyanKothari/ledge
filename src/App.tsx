@@ -5,6 +5,7 @@ import { Apps, isWhatsApp } from "./components/Apps";
 import { Drop } from "./components/Drop";
 import {
   BatteryRing,
+  ChatGptCard,
   ClaudeCard,
   ClockTile,
   MediaCard,
@@ -28,6 +29,7 @@ import {
   useConfig,
   dockOrder,
   type AiUsage,
+  type ChatGpt,
   type DockItem,
   type PhoneState,
   type CalendarState,
@@ -48,6 +50,7 @@ import {
 /** Dock item -> the Widgets switch that hides it (status, clock and apps always stay). */
 const WIDGET_OF: Partial<Record<DockItem, keyof Widgets>> = {
   claude: "ai",
+  chatgpt: "chatgpt",
   media: "media",
   event: "calendar",
   whatsapp: "whatsapp",
@@ -112,6 +115,7 @@ async function widgetMenu(e: React.MouseEvent, id: DockItem, order: DockItem[], 
     items.push({ item: "Separator" });
   }
   if (id === "claude") items.push({ id: "cl-open", text: "Open Claude", action: () => call.openKnown("Claude") }, { item: "Separator" });
+  if (id === "chatgpt") items.push({ id: "cg-open", text: "Open ChatGPT", action: () => call.openKnown("ChatGPT") }, { item: "Separator" });
   if (id === "media") items.push({ id: "sp-open", text: "Open Spotify", action: () => call.openKnown("Spotify") }, { item: "Separator" });
   if (key) items.push({ id: "hide", text: `Hide ${DOCK_LABELS[id]}`, action: () => saveCfg({ ...cfg, widgets: { ...cfg.widgets, [key]: false } }) });
   if (i > 0) items.push({ id: "left", text: "Move left", action: () => move(i - 1) });
@@ -123,7 +127,7 @@ async function widgetMenu(e: React.MouseEvent, id: DockItem, order: DockItem[], 
 
 
 /** Optional widgets, in the order they step aside when the screen is too narrow. */
-const DROP_ORDER = ["event", "battery", "system", "phone", "whatsapp", "claude", "media", "portfolio"] as const;
+const DROP_ORDER = ["event", "battery", "system", "phone", "chatgpt", "whatsapp", "claude", "media", "portfolio"] as const;
 
 export default function Dock() {
   const [cfg, saveCfg] = useConfig();
@@ -132,6 +136,7 @@ export default function Dock() {
   const media = useChannel<NowPlaying>("media");
   const ai = useChannel<AiUsage>("ai");
   const plan = useChannel<PlanLimits>("ai-plan");
+  const chatgpt = useChannel<ChatGpt>("chatgpt");
   const weather = useChannel<Weather>("weather");
   const controls = useChannel<Controls>("controls");
   const notifs = useChannel<NotifCenter>("notifications");
@@ -213,6 +218,7 @@ export default function Dock() {
   const gone = new Set<string>(DROP_ORDER.slice(0, dropped));
   const on: Record<DockItem, boolean> = {
     claude: w.ai,
+    chatgpt: w.chatgpt ?? true,
     apps: true,
     media: w.media,
     event: w.calendar,
@@ -241,6 +247,8 @@ export default function Dock() {
     switch (id as DockItem) {
       case "claude":
         return <ClaudeCard ai={ai} plan={plan} />;
+      case "chatgpt":
+        return <ChatGptCard g={chatgpt} />;
       case "apps":
         return (
           <div className="apps-group">

@@ -14,7 +14,9 @@ import {
   useIcon,
   useNow,
   useVolume,
+  windowLabel,
   type AiUsage,
+  type ChatGpt,
   type Controls,
   type NotifCenter,
   type NowPlaying,
@@ -25,7 +27,7 @@ import {
   type WinInfo,
 } from "../ipc";
 import { usePreview } from "./Apps";
-import { Bluetooth, Bolt, ChatTile, ClaudeTile, FundTile, Next, Offline, Pause, Play, Prev, Speaker, WeatherGlyph, WHATSAPP_APP, WifiLevel, Ethernet, Plane } from "./glyphs";
+import { Bluetooth, Bolt, ChatTile, ClaudeTile, CodexTile, FundTile, Next, Offline, Pause, Play, Prev, Speaker, WeatherGlyph, WHATSAPP_APP, WifiLevel, Ethernet, Plane } from "./glyphs";
 
 export const tone = (pct: number) => (pct >= 85 ? "red" : pct >= 60 ? "amber" : "green");
 
@@ -188,6 +190,43 @@ export function ClaudeCard({ ai, plan }: { ai: AiUsage | null; plan: PlanLimits 
           </div>
         ))}
       </div>
+    </button>
+  );
+}
+
+// ---------- ChatGPT ----------
+
+/** ChatGPT's plan limits. Without a reading it offers to sign in. */
+export function ChatGptCard({ g }: { g: ChatGpt | null }) {
+  const now = useNow(30_000);
+  const ref = useRef<HTMLButtonElement>(null);
+  if (!g || (!g.via && !g.installed && !g.connected)) return null;
+  const rows = g.windows.slice(0, 2);
+  return (
+    <button
+      ref={ref}
+      className={`card claude ${rows.some((w) => w.usedPercent >= 100) ? "limited" : ""}`}
+      onClick={() => openFlyout("chatgpt", ref.current, 340, 300)}
+      title={g.via === "chatgpt.com" ? "ChatGPT plan limits (Codex and agent work), from chatgpt.com" : g.via ? "From Codex's last session on this PC. Click to connect chatgpt.com." : "ChatGPT usage"}
+    >
+      <CodexTile />
+      {rows.length ? (
+        <div className="claude-grid">
+          {rows.map((w, i) => (
+            <div className="claude-row" key={i}>
+              <span className="lbl">{windowLabel(w.windowMinutes)}</span>
+              <Bar pct={w.usedPercent} tone={g.via !== "chatgpt.com" ? "idle" : i ? "blue" : undefined} />
+              <span className="dim">{resetLabel(w.resetsAt, now)}</span>
+              <span className="val">{Math.round(w.usedPercent)}%</span>
+            </div>
+          ))}
+        </div>
+      ) : (
+        <span className="cg-idle">
+          <b>ChatGPT</b>
+          <small>{!g.connected ? "Sign in" : g.error ? "Needs a look" : g.via ? "No limits" : "Reading…"}</small>
+        </span>
+      )}
     </button>
   );
 }
@@ -384,18 +423,19 @@ export function SystemCard({ s }: { s: SystemStats | null }) {
 }
 
 export function BatteryRing({ s }: { s: SystemStats | null }) {
+  const ref = useRef<HTMLButtonElement>(null);
   const b = s?.battery;
   if (!b) return null;
   const color = b.charging ? "var(--green)" : b.percent <= 15 ? "var(--red)" : b.percent <= 30 ? "var(--amber)" : "var(--green)";
   return (
-    <div className="card batt-card" title={`Battery ${b.percent}%${b.charging ? " · charging" : ""}`}>
+    <button ref={ref} className="card batt-card" onClick={() => openFlyout("battery", ref.current, 330, 560)} title={`Battery ${b.percent}%${b.charging ? " · plugged in" : ""}`}>
       <Ring pct={b.percent} size={34} stroke={3.6} color={color}>
         <span className="ring-num">
           {b.charging && <Bolt size={8} />}
           {b.percent}
         </span>
       </Ring>
-    </div>
+    </button>
   );
 }
 

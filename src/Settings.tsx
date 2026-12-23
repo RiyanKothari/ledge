@@ -2,12 +2,14 @@ import { invoke } from "@tauri-apps/api/core";
 import { emit, listen } from "@tauri-apps/api/event";
 import { useEffect, useRef, useState } from "react";
 import ConnectedApps from "./ConnectedApps";
+import NotifApps from "./NotifApps";
 import { ACCENTS, STYLES } from "./looks";
 import { call, DOCK_LABELS, dockOrder, useAppearance, useIcon, type Appearance, type Config, type Pin, type Widgets } from "./ipc";
 
 
 const WIDGET_LABELS: [keyof Widgets, string][] = [
   ["ai", "Claude usage"],
+  ["chatgpt", "ChatGPT usage"],
   ["media", "Now playing"],
   ["whatsapp", "WhatsApp"],
   ["portfolio", "RennSquare portfolio"],
@@ -30,6 +32,7 @@ const SECTIONS: [Section, string, string][] = [
 
 const WIDGET_OF: Partial<Record<string, keyof Widgets>> = {
   claude: "ai",
+  chatgpt: "chatgpt",
   media: "media",
   event: "calendar",
   whatsapp: "whatsapp",
@@ -71,7 +74,7 @@ function Toggle({ on, onChange, label, hint }: { on: boolean; onChange: (v: bool
   );
 }
 
-function Segmented<T extends string>({ value, options, onChange }: { value: T; options: [T, string][]; onChange: (v: T) => void }) {
+export function Segmented<T extends string>({ value, options, onChange }: { value: T; options: [T, string][]; onChange: (v: T) => void }) {
   return (
     <div className="seg">
       {options.map(([v, label]) => (
@@ -355,6 +358,8 @@ export default function Settings() {
               To stop Windows' own banners appearing too, turn on its Do not disturb (Settings → System → Notifications). Ledge still sees every
               notification.
             </p>
+            <h3>Apps</h3>
+            <NotifApps rules={draft.notifApps ?? {}} onChange={(r) => set("notifApps", r)} />
           </>
         )}
 

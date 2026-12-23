@@ -1,6 +1,6 @@
 import { useState, type ReactNode } from "react";
 import { ChatTile, ClaudeTile, CodexTile, FundTile, Phone, Play, WeatherGlyph } from "./components/glyphs";
-import { call, useChannel, useIcon, type AiUsage, type CalendarState, type Config, type NowPlaying, type PhoneState, type PlanLimits, type Portfolio, type Weather } from "./ipc";
+import { call, useChannel, useIcon, windowLabel, type CalendarState, type ChatGpt, type Config, type NowPlaying, type PhoneState, type PlanLimits, type Portfolio, type Weather } from "./ipc";
 
 const WHATSAPP_APP = "shell:AppsFolder\\5319275A.WhatsAppDesktop_cv1g1gvanyjgm!App";
 const PHONE_LINK = "shell:AppsFolder\\Microsoft.YourPhone_8wekyb3d8bbwe!App";
@@ -52,7 +52,6 @@ const CalendarLogo = () => (
 );
 
 const pct = (n: number) => `${Math.round(n)}%`;
-const hours = (m: number) => (m >= 1440 ? "week" : `${Math.round(m / 60)}-hour`);
 
 /** Calendar links are secrets: show only where they come from. */
 function calendarName(url: string): string {
@@ -70,7 +69,6 @@ function calendarName(url: string): string {
 /** Settings → Connected apps: every service Ledge talks to, its live status, and how to connect it. */
 export default function ConnectedApps({ draft, saved, set }: { draft: Config; saved: Config | null; set: Set }) {
   const plan = useChannel<PlanLimits>("ai-plan");
-  const ai = useChannel<AiUsage>("ai");
   const cal = useChannel<CalendarState>("calendar");
   const weather = useChannel<Weather>("weather");
   const media = useChannel<NowPlaying>("media");
@@ -90,12 +88,15 @@ export default function ConnectedApps({ draft, saved, set }: { draft: Config; sa
         ? `Connected · 5-hour ${pct(plan.fiveHour.usedPercent)}${plan.sevenDay ? ` · week ${pct(plan.sevenDay.usedPercent)}` : ""}`
         : "Connected · fetching your usage";
 
-  // ChatGPT (via Codex's own usage log on this PC)
-  const codex = ai?.codex;
-  const codexOn = !!codex?.available && !!codex.primary;
-  const codexStatus = codexOn
-    ? `Connected · ${codex!.planType ? `${codex!.planType[0].toUpperCase()}${codex!.planType.slice(1)} · ` : ""}${hours(codex!.primary!.windowMinutes)} ${pct(codex!.primary!.usedPercent)}${codex!.secondary ? ` · ${hours(codex!.secondary.windowMinutes)} ${pct(codex!.secondary.usedPercent)}` : ""}`
-    : "Not found on this PC";
+  // ChatGPT: chatgpt.com when signed in, else Codex's last log on this PC
+  const gpt = useChannel<ChatGpt>("chatgpt");
+  const gptOn = !!saved?.chatgptWeb;
+  const gptLimits = gpt?.windows.map((w) => `${windowLabel(w.windowMinutes)} ${pct(w.usedPercent)}`).join(" · ");
+  const gptStatus = gptOn
+    ? (gpt?.error ?? (gpt?.via === "chatgpt.com" ? ["Connected", gptLimits].filter(Boolean).join(" · ") : "Connected · fetching your usage"))
+    : gpt?.via
+      ? `From Codex on this PC · ${gptLimits}`
+      : "Not connected";
 
   // Calendars
   const urls = draft.icsUrls.filter((u) => u.trim());
@@ -147,17 +148,20 @@ export default function ConnectedApps({ draft, saved, set }: { draft: Config; sa
       <Card
         logo={<CodexTile size={36} />}
         name="ChatGPT"
-        state={codexOn ? "on" : "off"}
-        status={codexStatus}
-        about={
-          codexOn
-            ? "Your ChatGPT plan's usage limits, read from the Codex app on this PC. Nothing to sign in."
-            : "Ledge reads your ChatGPT plan's usage limits from Codex on this PC. Sign in to the Codex app or command line with your ChatGPT account and use it once. (ChatGPT doesn't publish usage numbers for ordinary chats.)"
-        }
+        state={gptOn ? (gpt?.error ? "warn" : "on") : gpt?.via ? "on" : "off"}
+        status={gptStatus}
+        about="Your plan's Codex and agent limits, live from chatgpt.com. You sign in once in a Ledge window; Ledge never sees your password. ChatGPT doesn't publish a count for ordinary chats."
         actions={
-          <button className="ghost" onClick={() => call.launch("https://chatgpt.com/codex")}>
-            Open Codex
-          </button>
+          <>
+            {gptOn && (
+              <button className="ghost" onClick={() => set("chatgptWeb", false)}>
+                Disconnect
+              </button>
+            )}
+            <button className="primary" onClick={() => call.chatgptConnect()}>
+              {gptOn ? "Sign in again" : "Connect"}
+            </button>
+          </>
         }
       />
 

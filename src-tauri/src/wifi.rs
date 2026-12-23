@@ -233,14 +233,117 @@ pub fn forget(ssid: &str) -> bool {
     unsafe { WlanDeleteProfile(c.h, &c.iface, &HSTRING::from(ssid), None) == ERROR_SUCCESS.0 }
 }
 
-#[allow(dead_code)]
-fn _profile_name(n: &WLAN_AVAILABLE_NETWORK) -> String {
-    wide(&n.strProfileName)
+// ---------- preferred networks ----------
+
+/// The networks this PC remembers, in the order Windows tries them.
+pub fn saved() -> Vec<String> {
+    let Some(c) = open() else { return Vec::new() };
+    unsafe {
+        let mut list: *mut WLAN_PROFILE_INFO_LIST = std::ptr::null_mut();
+        if WlanGetProfileList(c.h, &c.iface, None, &mut list) != ERROR_SUCCESS.0 || list.is_null() {
+            return Vec::new();
+        }
+        let l = &*list;
+        let out = std::slice::from_raw_parts(l.ProfileInfo.as_ptr(), l.dwNumberOfItems as usize).iter().map(|p| wide(&p.strProfileName)).collect();
+        WlanFreeMemory(list as *const _);
+        out
+    }
+}
+
+/// Puts `list` at the top of Windows' own order, so Windows itself joins them
+/// first, whether or not Ledge is running. Networks it doesn't know are skipped.
+pub fn set_preferred(list: &[String]) -> Result<(), String> {
+    let known = saved();
+    let c = open().ok_or("No Wi-Fi adapter")?;
+    for (i, name) in list.iter().filter(|n| known.contains(n)).enumerate() {
+        let r = unsafe { WlanSetProfilePosition(c.h, &c.iface, &HSTRING::from(name.as_str()), i as u32, None) };
+        if r != ERROR_SUCCESS.0 {
+            return Err(if r == 5 { format!("Windows doesn't let this account move “{name}”") } else { format!("Windows couldn't move “{name}” ({r})") });
+        }
+    }
+    Ok(())
+}
+
+/// Networks in range, without waiting for a scan: (name, signal).
+fn visible() -> Vec<(String, u32)> {
+    let Some(c) = open() else { return Vec::new() };
+    unsafe {
+        // Fresh results arrive in a few seconds, for the next look.
+        let _ = WlanScan(c.h, &c.iface, None, None, None);
+        let mut list: *mut WLAN_AVAILABLE_NETWORK_LIST = std::ptr::null_mut();
+        if WlanGetAvailableNetworkList(c.h, &c.iface, 0, None, &mut list) != ERROR_SUCCESS.0 || list.is_null() {
+            return Vec::new();
+        }
+        let l = &*list;
+        let out = std::slice::from_raw_parts(l.Network.as_ptr(), l.dwNumberOfItems as usize).iter().map(|n| (ssid_str(&n.dot11Ssid), n.wlanSignalQuality)).collect();
+        WlanFreeMemory(list as *const _);
+        out
+    }
+}
+
+/// Strong enough to be worth moving to.
+const GOOD_SIGNAL: u32 = 45;
+
+/// A better-liked network that has just come into range. One that was already
+/// there is left alone: you're on another network because you chose it.
+pub fn newly_better(preferred: &[String], current: &str, now: &[String], before: &[String]) -> Option<String> {
+    preferred.iter().take_while(|p| *p != current).find(|p| now.contains(p) && !before.contains(p)).cloned()
+}
+
+/// Moves to a preferred network as it comes into range (when that's switched on).
+pub fn spawn_watch() {
+    std::thread::Builder::new()
+        .name("ledge-wifi".into())
+        .spawn(|| {
+            // None: nothing to compare with yet, so whatever is in range counts as "already there".
+            let mut before: Option<Vec<String>> = None;
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(45));
+                let cfg = crate::config::get();
+                let current = now();
+                if !cfg.wifi_auto_switch || cfg.preferred_wifi.is_empty() || !current.connected {
+                    before = None; // Windows picks by its own order when it reconnects
+                    continue;
+                }
+                let near: Vec<String> = visible().into_iter().filter(|(_, s)| *s >= GOOD_SIGNAL).map(|(n, _)| n).collect();
+                if let Some(b) = &before {
+                    if let Some(to) = newly_better(&cfg.preferred_wifi, &current.ssid, &near, b) {
+                        let _ = connect(&to, None);
+                        crate::hub::wake();
+                    }
+                }
+                before = Some(near);
+            }
+        })
+        .expect("spawn wifi watch");
 }
 
 #[cfg(test)]
 mod tests {
-    use super::profile_xml;
+    use super::{newly_better, profile_xml};
+
+    #[test]
+    fn moves_only_to_a_preferred_network_that_just_appeared() {
+        let v = |x: &[&str]| x.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let liked = v(&["Home 5G", "Home"]);
+        assert_eq!(newly_better(&liked, "Cafe", &v(&["Cafe", "Home"]), &v(&["Cafe"])).as_deref(), Some("Home"));
+        assert_eq!(newly_better(&liked, "Home", &v(&["Home", "Home 5G"]), &v(&["Home"])).as_deref(), Some("Home 5G"));
+        assert_eq!(newly_better(&liked, "Home 5G", &v(&["Home"]), &[]), None, "never to one you like less");
+        assert_eq!(newly_better(&liked, "Cafe", &v(&["Cafe", "Home"]), &v(&["Cafe", "Home"])), None, "you chose Cafe with Home in range");
+        assert_eq!(newly_better(&[], "Cafe", &v(&["Home"]), &[]), None);
+    }
+
+    /// Puts the network Windows already tries first in first place: proves the
+    /// call is allowed without changing anything.
+    #[test]
+    #[ignore]
+    fn live_preferred_order() {
+        let before = super::saved();
+        println!("{} saved", before.len());
+        let c = super::open().unwrap();
+        let r = unsafe { super::WlanSetProfilePosition(c.h, &c.iface, &super::HSTRING::from(before[0].as_str()), 0, None) };
+        assert_eq!((r, super::saved()), (0, before));
+    }
 
     #[test]
     fn profile_escapes_and_validates() {

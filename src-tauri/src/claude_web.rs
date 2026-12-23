@@ -3,22 +3,29 @@
 //! Claude Code's logs only see Claude Code. Chats in the Claude app and on
 //! claude.ai use the same 5-hour and weekly limits, so a log-based estimate can
 //! never match. Instead the user signs in to claude.ai once, inside a Ledge
-//! window: Ledge never sees the password, and the session cookie stays in
-//! Ledge's own web view profile. Then, every couple of minutes (every 30 s while
-//! Claude Code is busy), Ledge opens a hidden, short-lived web view on claude.ai,
-//! asks the endpoint the Usage page itself uses, and closes the web view again.
-//! The answer is handed back through the page title, so the remote page gets no
-//! access to Ledge's commands.
+//! window (see `webusage.rs`), and every couple of minutes (every 30 s while
+//! Claude Code is busy) Ledge asks the endpoint the Usage page itself uses.
 
+use crate::webusage::{self, MARK, Site};
 use crate::{ai, config};
 use serde_json::Value;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
-use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindowBuilder};
+use tauri::AppHandle;
 
-const SIGNIN: &str = "claude-signin";
-const PROBE: &str = "claude-usage";
-const MARK: &str = "LEDGE";
+static SITE: Site = Site {
+    host: "claude.ai",
+    signin: "claude-signin",
+    probe: "claude-usage",
+    title: "Connect Claude — Ledge",
+    login: "https://claude.ai/login",
+    page: "https://claude.ai/robots.txt",
+    script,
+    apply,
+    failed: |e| STATE.lock().unwrap_or_else(|e| e.into_inner()).error = Some(e),
+    connected: |c| c.claude_web = true,
+    waiter: Mutex::new(None),
+};
 
 #[derive(Clone, Default, Debug, PartialEq)]
 pub struct WebPlan {
@@ -29,7 +36,6 @@ pub struct WebPlan {
 }
 
 static STATE: Mutex<WebPlan> = Mutex::new(WebPlan { five_hour: None, seven_day: None, fetched_at: None, error: None });
-static WAITER: Mutex<Option<tokio::sync::oneshot::Sender<String>>> = Mutex::new(None);
 
 pub fn state() -> WebPlan {
     STATE.lock().unwrap_or_else(|e| e.into_inner()).clone()
@@ -94,93 +100,12 @@ pub fn apply(report: &str) -> bool {
         return true;
     }
     let signed_in = v.get("signedIn").and_then(Value::as_bool).unwrap_or(false);
-    st.error = Some(if let Some(e) = v.get("error").and_then(Value::as_str) {
-        format!("claude.ai didn't answer ({e})")
-    } else if !signed_in {
-        "Signed out of claude.ai".into()
-    } else {
-        match v.get("status").and_then(Value::as_i64).unwrap_or(0) {
-            403 => "claude.ai wants to check the browser first".into(),
-            429 => "claude.ai is asking Ledge to slow down".into(),
-            s => format!("claude.ai answered with error {s}"),
-        }
-    });
+    st.error = Some(webusage::refusal(SITE.host, signed_in, v["status"].as_i64().unwrap_or(0), v["error"].as_str()));
     signed_in
 }
 
-fn report_of(title: &str) -> Option<&str> {
-    title.strip_prefix(MARK).filter(|r| r.starts_with('{'))
-}
-
-/// Opens the sign-in window. When claude.ai says the user is in, Ledge
-/// switches to exact numbers and closes the window.
 pub fn open_sign_in(app: &AppHandle) -> Result<(), String> {
-    if let Some(w) = app.get_webview_window(SIGNIN) {
-        let _ = w.show();
-        let _ = w.set_focus();
-        return Ok(());
-    }
-    let url = "https://claude.ai/login".parse().map_err(|e| format!("{e}"))?;
-    WebviewWindowBuilder::new(app, SIGNIN, WebviewUrl::External(url))
-        .title("Connect Claude — Ledge")
-        .inner_size(480.0, 760.0)
-        .center()
-        .theme(Some(tauri::Theme::Dark))
-        .initialization_script(script("signin"))
-        .on_document_title_changed(|w, title| {
-            let Some(report) = report_of(&title) else { return };
-            if apply(report) {
-                if let Ok(cfg) = config::update(|c| c.claude_web = true) {
-                    use tauri::Emitter;
-                    let _ = w.app_handle().emit("config", &cfg);
-                }
-                let w = w.clone();
-                tauri::async_runtime::spawn(async move {
-                    tokio::time::sleep(Duration::from_millis(600)).await;
-                    let _ = w.close();
-                });
-            }
-        })
-        .build()
-        .map(|_| ())
-        .map_err(|e| e.to_string())
-}
-
-/// One reading: a hidden web view, alive for a few seconds.
-async fn probe(app: &AppHandle) {
-    if let Some(old) = app.get_webview_window(PROBE) {
-        let _ = old.destroy();
-    }
-    let (tx, rx) = tokio::sync::oneshot::channel::<String>();
-    *WAITER.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
-    // A tiny static page on claude.ai: the script needs the origin, not the app.
-    let Ok(url) = "https://claude.ai/robots.txt".parse() else { return };
-    let built = WebviewWindowBuilder::new(app, PROBE, WebviewUrl::External(url))
-        .title("Ledge")
-        .visible(false)
-        .focused(false)
-        .skip_taskbar(true)
-        .inner_size(320.0, 240.0)
-        .initialization_script(script("usage"))
-        .on_document_title_changed(|_, title| {
-            if let Some(report) = report_of(&title) {
-                if let Some(tx) = WAITER.lock().unwrap_or_else(|e| e.into_inner()).take() {
-                    let _ = tx.send(report.to_string());
-                }
-            }
-        })
-        .build();
-    let Ok(w) = built else {
-        STATE.lock().unwrap_or_else(|e| e.into_inner()).error = Some("Couldn't open claude.ai".into());
-        return;
-    };
-    match tokio::time::timeout(Duration::from_secs(40), rx).await {
-        Ok(Ok(report)) => {
-            apply(&report);
-        }
-        _ => STATE.lock().unwrap_or_else(|e| e.into_inner()).error = Some("claude.ai didn't answer".into()),
-    }
-    let _ = w.destroy();
+    webusage::open_sign_in(app, &SITE)
 }
 
 pub async fn run(app: AppHandle) {
@@ -194,7 +119,7 @@ pub async fn run(app: AppHandle) {
             if age > Duration::from_secs(120) || (busy && age > Duration::from_secs(30)) {
                 last_tokens = tokens;
                 last = Some(Instant::now());
-                probe(&app).await;
+                webusage::probe(&app, &SITE).await;
             }
         } else {
             last = None;
@@ -206,12 +131,13 @@ pub async fn run(app: AppHandle) {
 /// Read again right away (after sign-in, or from the panel's refresh).
 pub fn refresh_now(app: &AppHandle) {
     let app = app.clone();
-    tauri::async_runtime::spawn(async move { probe(&app).await });
+    tauri::async_runtime::spawn(async move { webusage::probe(&app, &SITE).await });
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::webusage::report_of;
 
     #[test]
     fn reads_usage_reports() {

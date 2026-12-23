@@ -2,6 +2,7 @@
 //! A file that fails to parse is moved aside (config.json.bad), never overwritten.
 
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
@@ -22,6 +23,7 @@ pub struct Pin {
 #[serde(rename_all = "camelCase", default)]
 pub struct Widgets {
     pub ai: bool,
+    pub chatgpt: bool,
     pub system: bool,
     pub media: bool,
     pub calendar: bool,
@@ -37,7 +39,7 @@ pub struct Widgets {
 
 impl Default for Widgets {
     fn default() -> Self {
-        Self { ai: true, system: true, media: true, calendar: true, weather: true, whatsapp: true, portfolio: true, banners: true, phone: true, battery: true }
+        Self { ai: true, chatgpt: true, system: true, media: true, calendar: true, weather: true, whatsapp: true, portfolio: true, banners: true, phone: true, battery: true }
     }
 }
 
@@ -122,6 +124,16 @@ pub struct Config {
     pub banner_seconds: u32,
     /// Read the exact plan usage from claude.ai, signed in inside Ledge.
     pub claude_web: bool,
+    /// Read ChatGPT's plan limits from chatgpt.com, signed in inside Ledge.
+    pub chatgpt_web: bool,
+    /// Wi-Fi networks to join first, favourite first.
+    pub preferred_wifi: Vec<String>,
+    /// Move to a preferred network when it comes into range.
+    pub wifi_auto_switch: bool,
+    /// Per app (see `notify::source_key`): "quiet" (listed, no banner) or "off". Others are on.
+    pub notif_apps: BTreeMap<String, String>,
+    /// Control Center tiles the user took out.
+    pub control_hidden: Vec<String>,
     pub appearance: Appearance,
     /// Background-app (tray) icons, left to right, by executable path.
     pub tray_order: Vec<String>,
@@ -167,6 +179,11 @@ impl Default for Config {
             dnd: false,
             banner_seconds: 4,
             claude_web: false,
+            chatgpt_web: false,
+            preferred_wifi: Vec::new(),
+            wifi_auto_switch: false,
+            notif_apps: BTreeMap::new(),
+            control_hidden: Vec::new(),
             appearance: Appearance::default(),
             tray_order: Vec::new(),
             wake_word: false,

@@ -3,22 +3,20 @@ import {
   BatteryGlyph,
   Bluetooth,
   Check,
-  ChevronLeft,
   ChevronRight,
   Device,
   Gamepad,
   Gear,
   Headphones,
-  Leaf,
   Lock,
-  Moon,
+  Pencil,
   Next,
   Pause,
-  Person,
   Phone,
-  Plane,
   Play,
   Prev,
+  Star,
+  Up,
   Speaker,
   SunIcon,
   Wifi,
@@ -39,13 +37,16 @@ import {
   type Controls,
   type Network,
   type NowPlaying,
+  type PanelInfo,
   type PhoneState,
   type SystemStats,
 } from "../ipc";
 import { Spinner } from "./common";
+import { Header, Switch, useOptimistic } from "./controls";
+import { DisplayIcon, DisplayView, screenSummary, Tiles } from "./PcPanels";
 import { SystemPanel } from "./Panels";
 
-type View = "main" | "wifi" | "bt" | "outputs" | "system";
+type View = "main" | "wifi" | "wifi-pref" | "bt" | "outputs" | "display" | "system";
 
 /** A connection: the round button switches it, the rest opens its list. */
 function Link({
@@ -80,46 +81,6 @@ function Link({
       </button>
     </div>
   );
-}
-
-/** Round toggle with a caption underneath. */
-function Round({ icon, label, on, disabled, onToggle }: { icon: React.ReactNode; label: string; on: boolean; disabled?: boolean; onToggle: () => void }) {
-  return (
-    <div className={`qr ${on ? "on" : ""} ${disabled ? "disabled" : ""}`}>
-      <button className="qr-btn" onClick={onToggle} disabled={disabled} aria-pressed={on} title={label}>
-        {icon}
-      </button>
-      <span>{label}</span>
-    </div>
-  );
-}
-
-/** Runs an action, remembering the state we asked for until Windows reports it. */
-function useOptimistic() {
-  const [pending, setPending] = useState<Record<string, boolean>>({});
-  const [error, setError] = useState<string | null>(null);
-  const run = async (key: string, want: boolean, fn: () => Promise<unknown>) => {
-    setPending((p) => ({ ...p, [key]: want }));
-    setError(null);
-    try {
-      await fn();
-    } catch (e) {
-      setError(String(e));
-      setPending((p) => {
-        const { [key]: _, ...rest } = p;
-        return rest;
-      });
-    }
-    setTimeout(
-      () =>
-        setPending((p) => {
-          const { [key]: _, ...rest } = p;
-          return rest;
-        }),
-      2500,
-    );
-  };
-  return { pending, error, setError, run };
 }
 
 /** What's playing, with the buttons you reach for most. */
@@ -169,7 +130,9 @@ export function VolumeTube({ label, tall }: { label?: React.ReactNode; tall?: bo
 
 function MainView({ c, s, go }: { c: Controls; s: SystemStats | null; go: (v: View) => void }) {
   const { pending, error, run } = useOptimistic();
-  const [cfg, saveCfg] = useConfig();
+  const p = useChannel<PanelInfo>("panels");
+  const [editing, setEditing] = useState(false);
+  const screen = p?.screens[0];
   const bright = useChannel<number>("brightness") ?? c.brightness;
   const val = (k: string, real: boolean) => (k in pending ? pending[k] : real);
   const wifiOn = val("wifi", !!c.wifiOn);
@@ -218,32 +181,24 @@ function MainView({ c, s, go }: { c: Controls; s: SystemStats | null; go: (v: Vi
 
       {error && <div className="cc-error">{error}</div>}
 
-      <button className="cx-card cx-route" onClick={() => go("outputs")} title="Choose where sound plays">
-        <Speaker size={17} level={1} muted={false} />
-        <b>{out ? shortOutput(out.name) : "No sound output"}</b>
-        <ChevronRight size={13} />
-      </button>
+      <div className={screen ? "cx-routes" : ""}>
+        <button className="cx-card cx-route" onClick={() => go("outputs")} title="Choose where sound plays">
+          <Speaker size={17} level={1} muted={false} />
+          <b>{out ? shortOutput(out.name) : "No sound output"}</b>
+          <ChevronRight size={13} />
+        </button>
+        {screen && (
+          <button className="cx-card cx-route" onClick={() => go("display")} title="Display: refresh rate, HDR and colour">
+            <DisplayIcon size={17} />
+            <b>{screenSummary(screen) || "Display"}</b>
+            <ChevronRight size={13} />
+          </button>
+        )}
+      </div>
 
       <Playing />
 
-      <div className="cx-card cx-quick">
-        <Round icon={<Plane size={18} />} label="Flight" on={val("flight", c.flight)} onToggle={() => run("flight", !c.flight, () => call.flight(!c.flight))} />
-        <Round
-          icon={<Leaf size={18} />}
-          label="Saver"
-          on={val("saver", c.energySaver)}
-          onToggle={() => run("saver", !c.energySaver, () => call.energySaver(!c.energySaver))}
-        />
-        <Round
-          icon={<SunIcon size={18} />}
-          label="Night light"
-          on={val("night", !!c.nightLight)}
-          disabled={c.nightLight == null}
-          onToggle={() => run("night", !c.nightLight, () => call.nightLight(!c.nightLight))}
-        />
-        <Round icon={<Moon size={18} />} label="Focus" on={!!cfg?.dnd} onToggle={() => cfg && saveCfg({ ...cfg, dnd: !cfg.dnd })} />
-        <Round icon={<Person size={18} />} label="Access" on={false} onToggle={() => call.launch("ms-settings:easeofaccess")} />
-      </div>
+      <Tiles c={c} editing={editing} />
 
       <div className="cx-foot">
         {s?.battery && (
@@ -258,6 +213,9 @@ function MainView({ c, s, go }: { c: Controls; s: SystemStats | null; go: (v: Vi
             CPU {s.cpu}% · RAM {s.ram}%
           </button>
         )}
+        <button className={`icon-round ${editing ? "on" : ""}`} onClick={() => setEditing(!editing)} title={editing ? "Done" : "Choose tiles"} aria-label={editing ? "Done" : "Choose tiles"}>
+          {editing ? <Check size={16} /> : <Pencil size={15} />}
+        </button>
         <button className="icon-round" onClick={() => call.openSettings()} title="Ledge settings" aria-label="Ledge settings">
           <Gear size={16} />
         </button>
@@ -266,23 +224,84 @@ function MainView({ c, s, go }: { c: Controls; s: SystemStats | null; go: (v: Vi
   );
 }
 
-function Header({ title, back, right }: { title: string; back: () => void; right?: React.ReactNode }) {
+/** Networks to join first: Windows' own order, so it holds even when Ledge isn't running. */
+function PreferredView({ back }: { back: () => void }) {
+  const [cfg, saveCfg] = useConfig();
+  const [saved, setSaved] = useState<string[] | null>(null);
+  const [q, setQ] = useState("");
+  const [msg, setMsg] = useState<string | null>(null);
+  useEffect(() => {
+    call.wifiSaved().then(setSaved, () => setSaved([]));
+  }, []);
+  const list = cfg?.preferredWifi ?? [];
+  const put = (next: string[]) => {
+    setMsg(null);
+    call.wifiPrefer(next).catch((e) => setMsg(String(e)));
+  };
+  const rest = (saved ?? []).filter((n) => !list.includes(n) && n.toLowerCase().includes(q.trim().toLowerCase()));
   return (
-    <div className="sub-head">
-      <button className="icon-round" onClick={back} aria-label="Back">
-        <ChevronLeft size={16} />
-      </button>
-      <span>{title}</span>
-      {right}
+    <div className="sub">
+      <Header title="Preferred networks" back={back} />
+      {list.length === 0 ? (
+        <p className="empty">Choose the networks you like best. Windows joins the first one in range.</p>
+      ) : (
+        <ul className="list">
+          {list.map((n, i) => (
+            <li key={n} className="row">
+              <div className="row-main">
+                <span className="row-icon num">{i + 1}</span>
+                <span className="row-text">
+                  <b>{n}</b>
+                  {saved && !saved.includes(n) && <small>Not saved on this PC</small>}
+                </span>
+                {i > 0 && (
+                  <button className="icon-round sm" title="Move up" aria-label={`Move ${n} up`} onClick={() => put(list.map((x, j) => (j === i - 1 ? n : j === i ? list[i - 1] : x)))}>
+                    <Up size={12} />
+                  </button>
+                )}
+                <button className="star on" title="Stop preferring" aria-label={`Stop preferring ${n}`} onClick={() => put(list.filter((x) => x !== n))}>
+                  <Star size={16} />
+                </button>
+              </div>
+            </li>
+          ))}
+        </ul>
+      )}
+      {msg && <div className="cc-error">{msg}</div>}
+      <ul className="list gap">
+        <li className="row">
+          <div className="row-main">
+            <span className="row-text">
+              <b>Switch when one comes into range</b>
+              <small>Moves you off a network you like less.</small>
+            </span>
+            <Switch label="Switch when one comes into range" on={!!cfg?.wifiAutoSwitch} onChange={(v) => cfg && saveCfg({ ...cfg, wifiAutoSwitch: v })} />
+          </div>
+        </li>
+      </ul>
+      <h4 className="dv-h">Saved networks</h4>
+      {(saved?.length ?? 0) > 8 && <input className="wf-find" value={q} onChange={(e) => setQ(e.target.value)} placeholder="Find a network" spellCheck={false} />}
+      {!saved ? (
+        <p className="empty"><Spinner /></p>
+      ) : (
+        <ul className="list short">
+          {rest.map((n) => (
+            <li key={n} className="row">
+              <button className="row-main" onClick={() => put([...list, n])} title="Prefer this network">
+                <span className="row-text"><b>{n}</b></span>
+                <span className="star"><Star size={16} /></span>
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
     </div>
   );
 }
 
-function Switch({ on, onChange }: { on: boolean; onChange: (v: boolean) => void }) {
-  return <button className={`switch ${on ? "on" : ""}`} onClick={() => onChange(!on)} role="switch" aria-checked={on} />;
-}
-
-function WifiView({ c, back }: { c: Controls; back: () => void }) {
+function WifiView({ c, back, onPreferred }: { c: Controls; back: () => void; onPreferred: () => void }) {
+  const [cfg] = useConfig();
+  const liked = cfg?.preferredWifi ?? [];
   const [nets, setNets] = useState<Network[] | null>(null);
   const [open, setOpen] = useState<string | null>(null);
   const [pw, setPw] = useState("");
@@ -324,7 +343,18 @@ function WifiView({ c, back }: { c: Controls; back: () => void }) {
       ) : (
         <ul className="list">
           {nets.map((n) => (
-            <li key={n.ssid} className={`row ${n.connected ? "active" : ""}`}>
+            <li key={n.ssid} className={`row ${n.connected ? "active" : ""} ${n.saved || n.connected ? "starred" : ""}`}>
+              {(n.saved || n.connected) && (
+                <button
+                  className={`star ${liked.includes(n.ssid) ? "on" : ""}`}
+                  title={liked.includes(n.ssid) ? "Preferred. Tap to stop preferring" : "Prefer this network"}
+                  aria-label={`Prefer ${n.ssid}`}
+                  aria-pressed={liked.includes(n.ssid)}
+                  onClick={() => call.wifiPrefer(liked.includes(n.ssid) ? liked.filter((x) => x !== n.ssid) : [...liked, n.ssid]).catch((e) => setMsg(String(e)))}
+                >
+                  <Star size={16} />
+                </button>
+              )}
               <button
                 className="row-main"
                 onClick={() => {
@@ -336,7 +366,7 @@ function WifiView({ c, back }: { c: Controls; back: () => void }) {
                 <span className="row-icon"><WifiLevel signal={n.signal} size={17} /></span>
                 <span className="row-text">
                   <b>{n.ssid}</b>
-                  <small>{n.connected ? "Connected" : busy === n.ssid ? "Connecting…" : n.saved ? "Saved" : n.secure ? "Secured" : "Open"}</small>
+                  <small>{n.connected ? "Connected" : busy === n.ssid ? "Connecting…" : n.saved ? "Saved" : n.secure ? "Secured" : "Open"}{liked.includes(n.ssid) ? " · Preferred" : ""}</small>
                 </span>
                 {n.secure && <Lock size={12} />}
                 {n.connected && <Check size={15} />}
@@ -372,6 +402,12 @@ function WifiView({ c, back }: { c: Controls; back: () => void }) {
         </ul>
       )}
       {msg && <div className="cc-error">{msg}</div>}
+      <button className="cx-card cx-route wf-pref" onClick={onPreferred}>
+        <Star size={15} />
+        <b>Preferred networks</b>
+        {liked.length > 0 && <small>{liked.length}</small>}
+        <ChevronRight size={13} />
+      </button>
       {c.wifiOn && nets && (
         <button className="link center" onClick={scan}>
           Scan again
@@ -482,7 +518,9 @@ export function ControlCenter({ arg }: { arg?: string | null }) {
   useEffect(() => setView((arg as View) || "main"), [arg]);
   if (!c) return <p className="empty"><Spinner /></p>;
   const back = () => setView("main");
-  if (view === "wifi") return <WifiView c={c} back={back} />;
+  if (view === "wifi") return <WifiView c={c} back={back} onPreferred={() => setView("wifi-pref")} />;
+  if (view === "wifi-pref") return <PreferredView back={() => setView("wifi")} />;
+  if (view === "display") return <DisplayView c={c} back={back} />;
   if (view === "bt") return <BtView c={c} back={back} />;
   if (view === "outputs") return <OutputsView c={c} back={back} />;
   if (view === "system")
