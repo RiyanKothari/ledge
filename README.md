@@ -8,7 +8,7 @@ window previews, a calendar, and voice commands ("Hey Ledge, open WhatsApp").
 
 **You need:** Windows 11, 64-bit.
 
-1. **Download** `Ledge_0.12.0_x64-setup.exe` from the [latest release](https://github.com/RiyanKothari/ledge/releases/latest)
+1. **Download** the file ending in `x64-setup.exe` from the [latest release](https://github.com/RiyanKothari/ledge/releases/latest)
    (under *Assets*).
 2. **Run it.** The installer isn't code-signed yet, so Windows may show *"Windows protected your PC"* — click
    **More info → Run anyway**. It installs just for you (no admin needed) in a few seconds.
@@ -59,6 +59,20 @@ Settings (right-click the dock → Ledge settings) can show the welcome tour aga
 ### Found a bug?
 
 Open an issue on this repo (what you did, what happened, a screenshot if you can) or tell Riyan.
+
+## What's new in 0.13
+
+- **"Hey Ledge" that knows you.** Say it three times and Ledge learns your voice. After that it wakes for you, and ignores
+  videos and most other voices.
+- **Say it your own way**: "it's way too loud", "I need to focus", "should I take an umbrella". A small AI model on your PC
+  works out which command you mean.
+- **Better hearing**, with a larger speech model. It's a one-time 711 MB download when you turn voice on, and is only in
+  memory while you use it.
+- **Quiet while you talk.** When Ledge wakes, music and videos pause, other apps are muted and their microphones hear
+  silence. It all goes back once Ledge is done.
+- **Undo**, by voice or with a button, for volume, brightness, music, Do Not Disturb, Wi-Fi and Bluetooth. Ledge now asks
+  before it closes anything.
+- **A new voice card**: light rises from its edge as you speak, in place of the orb.
 
 ## What's new in 0.12
 
@@ -232,6 +246,7 @@ Ledge" and your voice samples are handled on your PC. Ledge contacts only these 
 | Service | When | What it gets |
 |---|---|---|
 | [LRCLIB](https://lrclib.net) | You open the music player while something is playing | Title, artist and length of what's playing, to find lyrics. There's no switch to turn this off yet. |
+| [Hugging Face](https://huggingface.co/privacy) | You turn voice on, once | A request for the speech, voice identity and meaning models. Each file is checked by hash |
 | [Open-Meteo](https://open-meteo.com/en/terms) | You've typed a city for the weather | The city, then its coordinates |
 | Your calendar links | You've added an iCal link | A request to that link |
 | [claude.ai](https://www.anthropic.com/legal/privacy) | You've connected Claude | A short-lived hidden page asks for your usage. The session stays in Ledge's own web view profile; Ledge never sees your password |
@@ -246,7 +261,8 @@ key pressed while the Windows key is held, and passes every other key straight o
 sent. Turning *Win + 1–9 opens dock apps* off in Settings removes the hook.
 
 Voice: with "Hey Ledge" on, the microphone stays open and Ledge listens on your PC only. Sound is held in memory for a few
-seconds and dropped. If you've set up voice match, clips of you saying "Hey Ledge" are kept in `%APPDATA%\Ledge\voice`.
+seconds and dropped. If you teach Ledge your voice, clips of you saying "Hey Ledge" are kept in `%APPDATA%\Ledge\voice`; *Forget* in Settings
+deletes them. What Ledge heard as a command is written to `%APPDATA%\Ledge\voice.log` (up to 128 KB) for troubleshooting.
 
 Glass: to bend the desktop into its rim, Ledge reads the pixels of a thin strip of screen around its own windows while they
 are showing. They stay in memory for that one drawing and are never saved or sent.
@@ -297,4 +313,7 @@ open-source projects. If it's accepted, this will apply to every signed release:
 
 [MIT](LICENSE). The installer also carries ([notices](src-tauri/licenses/THIRD-PARTY.txt)) [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx) and its wake-word model
 (Apache-2.0), [ONNX Runtime](https://github.com/microsoft/onnxruntime) (MIT) and the English
-[Moonshine](https://github.com/moonshine-ai/moonshine) speech model (MIT).
+[Moonshine](https://github.com/moonshine-ai/moonshine) speech model (MIT). Turning voice on downloads NVIDIA's
+[Parakeet TDT 0.6B v2](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v2) and the
+[WeSpeaker](https://huggingface.co/Wespeaker/wespeaker-voxceleb-resnet34-LM) voice identity model (both CC BY 4.0, converted to ONNX), and
+[all-MiniLM-L6-v2](https://huggingface.co/sentence-transformers/all-MiniLM-L6-v2) (Apache-2.0).

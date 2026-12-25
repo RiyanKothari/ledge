@@ -3,6 +3,7 @@ import { emit, listen } from "@tauri-apps/api/event";
 import { useEffect, useRef, useState } from "react";
 import ConnectedApps from "./ConnectedApps";
 import NotifApps from "./NotifApps";
+import VoiceSetup from "./VoiceSetup";
 import { ACCENTS, STYLES } from "./looks";
 import { call, DOCK_LABELS, dockOrder, useAppearance, useIcon, type Appearance, type Config, type Pin, type Widgets } from "./ipc";
 
@@ -96,10 +97,8 @@ export default function Settings() {
   const draftRef = useRef<Config | null>(null);
   draftRef.current = draft;
   const [voiceKey, setVoiceKey] = useState("");
-  const [samples, setSamples] = useState<[number, string]>([0, ""]);
   useEffect(() => {
     invoke<string>("voice_hotkey").then(setVoiceKey);
-    invoke<[number, string]>("voice_samples").then(setSamples);
     invoke<string | null>("settings_tab_take").then((t) => t && setTab(t as Section));
     const offTab = listen<string>("settings-tab", (e) => setTab(e.payload as Section));
     invoke<Config>("get_config").then((c) => {
@@ -390,27 +389,15 @@ export default function Settings() {
                 on={draft.wakeWord}
                 onChange={(v) => set("wakeWord", v)}
                 label="Listen for “Hey Ledge”"
-                hint="Say “Hey Ledge, what's the weather?” or “Hey Ledge, open WhatsApp”. Recognised on this PC by Ledge itself; your voice is never sent or saved unless voice match learns from it. Keeps the microphone on while enabled."
+                hint="Say “Hey Ledge, what's the weather?” or “Hey Ledge, open WhatsApp”. Recognised on this PC by Ledge itself; your voice never leaves it. Keeps the microphone on while enabled."
               />
-              <div className="row">
-                <span>
-                  Voice match{samples[0] >= 3 ? ` · ${samples[0]} samples of your voice` : " · off"}
-                  <small>
-                    {samples[0] >= 3
-                      ? "Ledge recognises your own “Hey Ledge” and keeps learning: when it clearly hears you but the match misses, it saves that clip here as a new sample."
-                      : "Put 3 or more short WAV clips (16 kHz) of you saying “Hey Ledge” in this folder."}
-                  </small>
-                </span>
-                <button className="ghost" onClick={() => call.launch(samples[1])}>
-                  Open folder
-                </button>
-              </div>
+              {draft.wakeWord && <VoiceSetup />}
               <Toggle on={draft.voiceReplies} onChange={(v) => set("voiceReplies", v)} label="Speak answers out loud" hint="Uses your Windows voice (Settings → Time & language → Speech)." />
             </div>
             <p className="hint">
               Or press <code>{voiceKey || "the mic on the dock"}</code> (or the mic on the dock) and just ask. Questions: “what time is it”, “what's the weather”,
               “how much battery”, “what's playing”, “what's next on my calendar”, “Claude usage”, “set a timer for ten minutes”. Commands: “open Chrome”, “close WhatsApp”, “close this window”, “pause”,
-              “next song”, “volume forty”, “do not disturb on”, “Wi-Fi off”, “lock the computer”, “take a screenshot”. Say it your own way, or two things at once: “pause and turn it down a bit”. “Search for…”, “ask
+              “next song”, “volume forty”, “do not disturb on”, “Wi-Fi off”, “lock the computer”, “take a screenshot”. Say it your own way (“it's way too loud”, “I need to focus”), or two things at once: “pause and turn it down a bit”. “Undo” takes the last change back, and Ledge asks before it closes anything. “Search for…”, “ask
               Claude…” and “play…” open the browser, Claude or Spotify with your words.
             </p>
             <p className="hint">

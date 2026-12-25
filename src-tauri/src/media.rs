@@ -4,6 +4,7 @@
 use crate::hub;
 use base64::Engine;
 use serde::Serialize;
+use std::sync::Mutex;
 use std::time::Duration;
 use tauri::AppHandle;
 use windows::Media::Control::{
@@ -41,16 +42,70 @@ fn manager() -> windows::core::Result<Manager> {
     Manager::RequestAsync()?.join()
 }
 
-/// A session that is playing wins; otherwise whatever Windows calls current.
-fn pick(mgr: &Manager) -> Option<Session> {
-    let sessions = mgr.GetSessions().ok()?;
-    for s in &sessions {
-        let playing = s.GetPlaybackInfo().and_then(|i| i.PlaybackStatus()).ok() == Some(Status::Playing);
-        if playing {
-            return Some(s);
+/// Apps Ledge paused while it listens (quiet.rs). To you they're still playing:
+/// they go on when it's done, unless you ask for a pause.
+static HELD: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+fn held() -> std::sync::MutexGuard<'static, Vec<String>> {
+    HELD.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn app_of(s: &Session) -> String {
+    s.SourceAppUserModelId().map(|a| a.to_string()).unwrap_or_default()
+}
+
+fn status(s: &Session) -> Option<Status> {
+    s.GetPlaybackInfo().and_then(|i| i.PlaybackStatus()).ok()
+}
+
+/// Every app with something to play. Tests only ever see the player they started,
+/// never your music.
+fn sessions(mgr: &Manager) -> Vec<Session> {
+    let all = mgr.GetSessions().map(|s| (&s).into_iter().collect::<Vec<_>>()).unwrap_or_default();
+    if cfg!(test) {
+        let mine = std::env::var("LEDGE_PLAYER").unwrap_or_else(|_| "none".into());
+        return all.into_iter().filter(|s| app_of(s).to_lowercase().contains(&mine)).collect();
+    }
+    all
+}
+
+/// Pauses everything that's playing; how many apps that was.
+pub fn hold() -> usize {
+    let Ok(mgr) = manager() else { return 0 };
+    let playing: Vec<Session> = sessions(&mgr).into_iter().filter(|s| status(s) == Some(Status::Playing)).collect();
+    held().extend(playing.iter().map(app_of));
+    for s in &playing {
+        if !s.TryPauseAsync().and_then(|op| op.join()).unwrap_or(false) {
+            let id = app_of(s);
+            held().retain(|h| *h != id);
         }
     }
-    mgr.GetCurrentSession().ok()
+    held().len()
+}
+
+/// Lets what `hold` paused go on.
+pub fn resume() {
+    let ids = std::mem::take(&mut *held());
+    if ids.is_empty() {
+        return;
+    }
+    let Ok(mgr) = manager() else { return };
+    for s in sessions(&mgr) {
+        if ids.contains(&app_of(&s)) && !matches!(status(&s), Some(Status::Stopped | Status::Closed)) {
+            let _ = s.TryPlayAsync().and_then(|op| op.join());
+        }
+    }
+}
+
+/// A session that is playing wins, then one Ledge is holding; otherwise
+/// whatever Windows calls current.
+fn pick(mgr: &Manager) -> Option<Session> {
+    let all = sessions(mgr);
+    let playing = all.iter().find(|s| status(s) == Some(Status::Playing));
+    if let Some(s) = playing.or_else(|| all.iter().find(|s| held().contains(&app_of(s)))) {
+        return Some(s.clone());
+    }
+    if cfg!(test) { None } else { mgr.GetCurrentSession().ok() }
 }
 
 fn read_art(props: &Props) -> Option<String> {
@@ -72,6 +127,15 @@ pub fn control(action: &str, position_ms: Option<i64>) -> bool {
     let run = || -> windows::core::Result<bool> {
         let mgr = manager()?;
         let Some(s) = pick(&mgr) else { return Ok(false) };
+        if action == "toggle" {
+            // Paused by Ledge, so "playing": pausing it means not going on later.
+            let id = app_of(&s);
+            let was = held().len();
+            held().retain(|h| *h != id);
+            if held().len() < was {
+                return if status(&s) == Some(Status::Playing) { s.TryPauseAsync()?.join() } else { Ok(true) };
+            }
+        }
         let op = match action {
             "toggle" => s.TryTogglePlayPauseAsync()?,
             "next" => s.TrySkipNextAsync()?,
@@ -92,6 +156,47 @@ pub fn control(action: &str, position_ms: Option<i64>) -> bool {
         op.join()
     };
     run().unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Needs an app that's playing (LEDGE_PLAYER: part of its id); no other is
+    /// touched. `cargo test --lib media::tests::live_hold -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn live_hold() {
+        let now = || -> Vec<(String, Option<Status>)> { sessions(&manager().unwrap()).into_iter().map(|s| (app_of(&s), status(&s))).collect() };
+        let playing = |v: &[(String, Option<Status>)]| v.iter().filter(|(_, s)| *s == Some(Status::Playing)).map(|(a, _)| a.clone()).collect::<Vec<_>>();
+        let wait = || std::thread::sleep(Duration::from_millis(600));
+        let before = playing(&now());
+        println!("playing: {before:?}");
+        assert!(before.len() == 1, "start one player first");
+
+        let t = std::time::Instant::now();
+        assert_eq!(hold(), 1);
+        println!("paused in {:?}", t.elapsed());
+        wait();
+        assert!(playing(&now()).is_empty());
+        resume();
+        wait();
+        assert_eq!(playing(&now()), before, "goes on by itself");
+
+        // "Hey Ledge, pause": it stays paused.
+        hold();
+        wait();
+        assert!(control("toggle", None));
+        resume();
+        wait();
+        assert!(playing(&now()).is_empty(), "a pause you asked for stays");
+
+        // Paused before you woke Ledge: it stays paused.
+        assert_eq!(hold(), 0);
+        resume();
+        wait();
+        assert!(playing(&now()).is_empty());
+    }
 }
 
 pub fn spawn(app: AppHandle) {
@@ -125,7 +230,7 @@ pub fn spawn(app: AppHandle) {
                         use windows::Media::MediaPlaybackAutoRepeatMode as R;
                         if m == R::Track { "track" } else if m == R::List { "list" } else { "none" }.to_string()
                     });
-                    let playing = info.as_ref().and_then(|i| i.PlaybackStatus().ok()) == Some(Status::Playing);
+                    let playing = info.as_ref().and_then(|i| i.PlaybackStatus().ok()) == Some(Status::Playing) || held().contains(&app_of(&s));
                     let can_seek = info
                         .as_ref()
                         .and_then(|i| i.Controls().ok())
@@ -146,7 +251,7 @@ pub fn spawn(app: AppHandle) {
                     Some(NowPlaying {
                         title,
                         artist,
-                        source_app: s.SourceAppUserModelId().map(|a| a.to_string()).unwrap_or_default(),
+                        source_app: app_of(&s),
                         playing,
                         art: art.clone(),
                         position_ms: pos,

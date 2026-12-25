@@ -3,19 +3,21 @@
 //! battery, what's playing, your next event, Claude usage, timers) and runs
 //! commands: "open WhatsApp", "pause", "volume forty", "Wi-Fi off"...
 //!
-//! ear.rs hears, speech.rs writes it down, intent.rs works out what you meant;
-//! this file does it and shows the card. All of it runs on this PC. What was
+//! ear.rs hears, speech.rs writes it down, intent.rs and meaning.rs work out what
+//! you meant; this file does it (after asking, before it closes anything), can
+//! take it back, and shows the card. All of it runs on this PC. What was
 //! heard is written to `%APPDATA%\Ledge\voice.log` for troubleshooting.
 
 use crate::ear::{self, Event};
-use crate::intent::{Action, Phrasebook, risky};
-use crate::{appbar, claude_web, config, controls, hub, shell, system, winwatch};
+use crate::intent::{self, Action, Phrasebook, Understood, risky};
+use crate::meaning::Meaning;
+use crate::{appbar, claude_web, config, controls, glass, hub, quiet, shell, system, winwatch};
 use chrono::{Datelike, Local, TimeZone};
 use serde::Serialize;
 use serde_json::Value;
 use std::io::Write as _;
 use std::sync::{Arc, Mutex};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager};
 use windows::core::HSTRING;
@@ -23,13 +25,17 @@ use windows::core::HSTRING;
 #[derive(Serialize, Clone, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct VoiceState {
-    /// "listening", "done", "unknown", "error"
+    /// "listening", "thinking", "ask", "done", "unknown", "error", "teach"
     pub state: String,
     pub heard: String,
     pub said: String,
     pub detail: String,
     /// mic, clock, calendar, weather, battery, music, timer, check, help, lock, claude
     pub icon: String,
+    /// The change can be taken back.
+    pub undo: bool,
+    /// Teaching Ledge your voice: takes so far.
+    pub takes: usize,
 }
 
 /// What Ledge shows (and maybe says) after a command.
@@ -40,6 +46,8 @@ pub struct Reply {
     pub icon: &'static str,
     /// Spoken out loud (when "Speak answers" is on).
     pub speak: Option<String>,
+    pub undo: bool,
+    pub takes: usize,
 }
 
 fn reply(said: impl Into<String>, icon: &'static str) -> Reply {
@@ -47,7 +55,7 @@ fn reply(said: impl Into<String>, icon: &'static str) -> Reply {
 }
 
 fn answer(said: impl Into<String>, detail: impl Into<String>, icon: &'static str, speak: impl Into<String>) -> Reply {
-    Reply { said: said.into(), detail: detail.into(), icon, speak: Some(speak.into()) }
+    Reply { said: said.into(), detail: detail.into(), icon, speak: Some(speak.into()), ..Default::default() }
 }
 
 /// Bumped whenever the card shows something new, so an older "hide" can't close it.
@@ -58,11 +66,9 @@ fn publish(app: &AppHandle, state: &str, heard: &str, r: &Reply) {
     let _ = app.emit_to(
         "voice",
         "voice",
-        VoiceState { state: state.into(), heard: heard.into(), said: r.said.clone(), detail: r.detail.clone(), icon: r.icon.into() },
+        VoiceState { state: state.into(), heard: heard.into(), said: r.said.clone(), detail: r.detail.clone(), icon: r.icon.into(), undo: r.undo, takes: r.takes },
     );
 }
-
-// ---------- words ----------
 
 // ---------- answers ----------
 
@@ -306,6 +312,70 @@ fn hush() {
     }
 }
 
+// ---------- taking it back ----------
+
+/// How things were before a change.
+#[derive(Debug, Clone, PartialEq)]
+enum Back {
+    Volume(f32, bool),
+    Brightness(u8),
+    Dnd(bool),
+    Radio(&'static str, bool),
+    Music(bool),
+    Timer,
+}
+
+static BACK: Mutex<Option<(Instant, Vec<Back>)>> = Mutex::new(None);
+
+/// What `a` is about to change, as it is now.
+fn before(a: &Action) -> Option<Back> {
+    let radio = |k: &str| hub::last("controls").and_then(|c| c[if k == "wifi" { "wifiOn" } else { "bluetoothOn" }].as_bool());
+    match a {
+        Action::Volume(_) | Action::VolumeStep(_) | Action::Mute(_) => system::volume().map(|v| Back::Volume(v.level, v.muted)),
+        Action::Brightness(_) | Action::BrightnessStep(_) => crate::levels::panel_brightness().map(Back::Brightness),
+        Action::Dnd(on) => Some(config::get().dnd).filter(|d| d != on).map(Back::Dnd),
+        Action::Radio(k, on) => radio(k).filter(|r| r != on).map(|r| Back::Radio(k, r)),
+        Action::Media("play" | "pause") => hub::last("media").and_then(|m| m["playing"].as_bool()).filter(|p| *p != (*a == Action::Media("play"))).map(Back::Music),
+        Action::Timer(_) => Some(Back::Timer),
+        _ => None,
+    }
+}
+
+fn put_back(app: &AppHandle, b: &Back) -> Reply {
+    match b {
+        Back::Volume(l, muted) => {
+            run(app, &Action::Volume(*l));
+            run(app, &Action::Mute(*muted));
+            reply(if *muted { "Muted again".to_string() } else { format!("Volume back to {}", (l * 100.0).round()) }, "undo")
+        }
+        Back::Brightness(p) => match controls::set_brightness(*p) {
+            Ok(()) => reply(format!("Brightness back to {p}"), "undo"),
+            Err(e) => reply(e, "help"),
+        },
+        Back::Dnd(on) => Reply { icon: "undo", ..run(app, &Action::Dnd(*on)) },
+        Back::Radio(k, on) => Reply { icon: "undo", ..run(app, &Action::Radio(k, *on)) },
+        Back::Music(playing) => Reply { icon: "undo", ..run(app, &Action::Media(if *playing { "play" } else { "pause" })) },
+        Back::Timer => run(app, &Action::CancelTimer),
+    }
+}
+
+/// Puts the last change back, if it was in the last ten minutes.
+fn undo_last(app: &AppHandle) -> Reply {
+    let last = BACK.lock().unwrap_or_else(|e| e.into_inner()).take().filter(|(at, _)| at.elapsed() < Duration::from_secs(600));
+    let Some((_, all)) = last else { return reply("Nothing to undo", "help") };
+    let mut r: Vec<Reply> = all.iter().rev().map(|b| put_back(app, b)).collect();
+    let said = r.iter().map(|r| r.said.as_str()).collect::<Vec<_>>().join(" · ");
+    Reply { said, speak: None, ..r.remove(0) }
+}
+
+/// The Undo button on the card.
+pub fn undo(app: &AppHandle) {
+    let r = undo_last(app);
+    log(&format!("undo button -> {}", r.said));
+    publish(app, "done", "", &r);
+    hide_later(app, Duration::from_millis(1800));
+}
+
 // ---------- running a command ----------
 
 fn run(app: &AppHandle, action: &Action) -> Reply {
@@ -432,6 +502,7 @@ fn run(app: &AppHandle, action: &Action) -> Reply {
             let _ = shell::run(|| shell::launch("ms-screenclip:"));
             reply("Snip a screenshot", "check")
         }
+        Action::Undo => undo_last(app),
         Action::Cancel => {
             hush();
             reply("", "mic")
@@ -479,6 +550,29 @@ static AWAKE: AtomicBool = AtomicBool::new(false);
 static ASKED: AtomicBool = AtomicBool::new(false);
 /// One more try after words Ledge couldn't use.
 static RETRIED: AtomicBool = AtomicBool::new(false);
+
+/// Requests being worked out, done or answered.
+static WORKING: AtomicUsize = AtomicUsize::new(0);
+
+struct Working;
+
+impl Working {
+    fn new() -> Self {
+        WORKING.fetch_add(1, Ordering::SeqCst);
+        Working
+    }
+}
+
+impl Drop for Working {
+    fn drop(&mut self) {
+        WORKING.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Listening to you or busy with what you asked: other sound stays away (quiet.rs).
+pub(crate) fn attentive() -> bool {
+    AWAKE.load(Ordering::SeqCst) || WORKING.load(Ordering::SeqCst) > 0
+}
 
 pub(crate) fn log_line(line: &str) {
     log(line);
@@ -542,6 +636,7 @@ fn hide_later(app: &AppHandle, after: Duration) {
 
 fn wake_up(app: &AppHandle, said: &str, chime: bool) {
     AWAKE.store(true, Ordering::SeqCst);
+    quiet::start();
     publish(app, "listening", "", &reply(said, "mic"));
     show(app, true);
     if chime {
@@ -555,6 +650,31 @@ fn on_event(app: &AppHandle, e: Event) {
             ASKED.store(false, Ordering::SeqCst);
             RETRIED.store(false, Ordering::SeqCst);
             wake_up(app, "Listening…", true);
+            std::thread::spawn(Meaning::get);
+        }
+        Event::Thinking => {
+            if AWAKE.load(Ordering::SeqCst) {
+                let _ = app.emit_to("voice", "voice-thinking", ());
+            }
+        }
+        Event::Level(l) => {
+            let _ = app.emit_to("voice", "voice-level", l);
+        }
+        Event::Taught { takes, note } => {
+            if takes == ear::TAKES {
+                AWAKE.store(false, Ordering::SeqCst);
+                publish(app, "teach", "", &Reply { said: "Got it, I know your voice".into(), detail: "Say “Hey Ledge” whenever you need me".into(), icon: "check", takes, ..Default::default() });
+                hub::publish(app, "voice-samples", &crate::voicematch::sample_count());
+                sound("Speech Sleep.wav", false);
+                hide_later(app, Duration::from_millis(3200));
+            } else {
+                lesson_card(app, takes, note);
+            }
+        }
+        Event::TaughtNot(why) => {
+            AWAKE.store(false, Ordering::SeqCst);
+            publish(app, "unknown", "", &Reply { said: why, detail: "Start again from Ledge settings".into(), icon: "help", ..Default::default() });
+            hide_later(app, Duration::from_millis(2600));
         }
         Event::Words(w) => {
             if AWAKE.load(Ordering::SeqCst) {
@@ -562,18 +682,23 @@ fn on_event(app: &AppHandle, e: Event) {
             }
         }
         Event::Said { texts, sure, learn } => {
+            let working = Working::new();
             AWAKE.store(false, Ordering::SeqCst);
             // Not on the listening thread: commands and answers take a while.
             let app = app.clone();
             std::thread::spawn(move || {
+                let _working = working;
                 com_init();
                 on_said(&app, &texts, sure, learn);
             });
         }
         Event::Nobody { button } => {
             AWAKE.store(false, Ordering::SeqCst);
+            if PENDING.lock().unwrap_or_else(|e| e.into_inner()).take().is_some() {
+                return show(app, false); // no answer: leave things as they are
+            }
             if button && ASKED.load(Ordering::SeqCst) {
-                publish(app, "unknown", "", &Reply { said: "I didn't hear anything".into(), detail: "Try “what's the weather?” or “open WhatsApp”".into(), icon: "help", speak: None });
+                publish(app, "unknown", "", &Reply { said: "I didn't hear anything".into(), detail: "Try “what's the weather?” or “open WhatsApp”".into(), icon: "help", ..Default::default() });
                 hide_later(app, Duration::from_millis(1800));
             } else {
                 // Most likely not meant for Ledge: leave quietly.
@@ -582,21 +707,62 @@ fn on_event(app: &AppHandle, e: Event) {
         }
         Event::Broken(e) => {
             AWAKE.store(false, Ordering::SeqCst);
-            publish(app, "error", "", &Reply { said: "Voice isn't available".into(), detail: e, icon: "help", speak: None });
+            publish(app, "error", "", &Reply { said: "Voice isn't available".into(), detail: e, icon: "help", ..Default::default() });
             show(app, true);
             hide_later(app, Duration::from_millis(3600));
         }
     }
 }
 
+/// What was asked, from the readings of it: word for word in any of them, then
+/// by meaning, best reading first. Only half `sure` it was for Ledge: just a
+/// clear, harmless request counts.
+pub(crate) fn make_out(book: &Phrasebook, texts: &[String], sure: bool) -> Option<(String, Understood)> {
+    let exact = texts.iter().filter_map(|t| Some((t.clone(), book.understand(t)?))).find(|(_, u)| u.exact);
+    if !sure {
+        return exact.filter(|(_, u)| !u.actions.iter().any(risky));
+    }
+    exact.or_else(|| {
+        let m = Meaning::get();
+        texts.iter().find_map(|t| Some((t.clone(), book.understand_loosely(t, &|s| m.and_then(|m| m.understand(s)))?)))
+    })
+}
+
+/// Waiting for a yes before doing this.
+static PENDING: Mutex<Option<(String, Vec<Action>)>> = Mutex::new(None);
+
+fn question(a: &[Action]) -> String {
+    match a.iter().find(|a| intent::ask_first(a, false)) {
+        Some(Action::Close(name, _)) => format!("Close {name}?"),
+        Some(Action::Lock) => "Lock this PC?".into(),
+        _ => "Close this window?".into(),
+    }
+}
+
+/// Yes or No on the card.
+pub fn answer_card(app: &AppHandle, yes: bool) {
+    let _working = Working::new();
+    AWAKE.store(false, Ordering::SeqCst);
+    ear::cancel();
+    let p = PENDING.lock().unwrap_or_else(|e| e.into_inner()).take();
+    match p.filter(|_| yes) {
+        Some((text, actions)) => carry_out(app, &text, &actions),
+        None => show(app, false),
+    }
+}
+
 /// Does what was asked, shows the result, and says the answer.
 fn on_said(app: &AppHandle, texts: &[String], sure: bool, learn: Option<Vec<f32>>) {
     let book = phrasebook();
-    let found = texts
-        .iter()
-        .filter_map(|t| book.understand(t).map(|u| (t, u)))
-        // Only half sure it was for Ledge: just a clear, harmless request counts.
-        .find(|(_, u)| sure || (u.exact && !u.actions.iter().any(risky)));
+    let waiting = PENDING.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if let Some((text, actions)) = waiting {
+        match texts.iter().find_map(|t| intent::yes_or_no(t)) {
+            Some(true) => return carry_out(app, &text, &actions),
+            Some(false) => return show(app, false),
+            None => {} // something else entirely
+        }
+    }
+    let found = make_out(&book, texts, sure);
     log(&format!("heard {texts:?} -> {}", found.as_ref().map(|(_, u)| format!("{:?}", u.actions)).unwrap_or_else(|| "nothing I can do".into())));
     let Some((text, u)) = found else {
         if !sure {
@@ -625,12 +791,34 @@ fn on_said(app: &AppHandle, texts: &[String], sure: bool, learn: Option<Vec<f32>
         show(app, false);
         return;
     }
-    let replies: Vec<Reply> = u.actions.iter().map(|a| run(app, a)).collect();
+    if u.actions.iter().any(|a| intent::ask_first(a, u.exact)) {
+        let q = question(&u.actions);
+        *PENDING.lock().unwrap_or_else(|e| e.into_inner()) = Some((text.clone(), u.actions));
+        AWAKE.store(true, Ordering::SeqCst);
+        quiet::start();
+        ASKED.store(false, Ordering::SeqCst);
+        publish(app, "ask", &text_case(&text), &reply(q, "help"));
+        show(app, true);
+        ear::arm();
+        return start_ear(app);
+    }
+    carry_out(app, &text, &u.actions);
+}
+
+fn carry_out(app: &AppHandle, text: &str, actions: &[Action]) {
+    let back: Vec<Back> = actions.iter().filter_map(before).collect();
+    let undo = !back.is_empty();
+    let replies: Vec<Reply> = actions.iter().map(|a| run(app, a)).collect();
+    if undo {
+        *BACK.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), back));
+    }
     let r = Reply {
         said: replies.iter().map(|r| r.said.as_str()).filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · "),
         detail: replies.iter().map(|r| r.detail.as_str()).find(|d| !d.is_empty()).unwrap_or_default().to_string(),
         icon: replies[0].icon,
         speak: Some(replies.iter().filter_map(|r| r.speak.as_deref()).collect::<Vec<_>>().join(" ")).filter(|s| !s.is_empty()),
+        undo,
+        takes: 0,
     };
     publish(app, "done", &text_case(text), &r);
     show(app, true);
@@ -639,7 +827,7 @@ fn on_said(app: &AppHandle, texts: &[String], sure: bool, learn: Option<Vec<f32>
         say(s);
     }
     // Answers stay long enough to read; quick actions just confirm.
-    let keep = Duration::from_millis(if r.speak.is_some() { 5000 } else { 1800 });
+    let keep = Duration::from_millis(if r.speak.is_some() { 5000 } else if r.undo { 3400 } else { 1800 });
     hide_later(app, keep.saturating_sub(start.elapsed()).max(Duration::from_millis(900)));
 }
 
@@ -654,10 +842,35 @@ fn start_ear(app: &AppHandle) {
     ear::ensure(move |e| on_event(&app, e));
 }
 
+fn lesson_card(app: &AppHandle, takes: usize, note: &'static str) {
+    publish(
+        app,
+        "teach",
+        &format!("Teach Ledge your voice · {} of {}", takes + 1, ear::TAKES),
+        &Reply { said: "Say “Hey Ledge”".into(), detail: if note.is_empty() && takes > 0 { "Good. Once more".into() } else { note.into() }, icon: "mic", takes, ..Default::default() },
+    );
+}
+
+/// Learns your voice: asks for "Hey Ledge" three times.
+pub fn teach(app: &AppHandle) -> Result<(), String> {
+    if !crate::models::ready() {
+        return Err("The voice models are still missing".into());
+    }
+    hush();
+    AWAKE.store(true, Ordering::SeqCst);
+    quiet::start();
+    lesson_card(app, 0, "");
+    show(app, true);
+    ear::teach();
+    start_ear(app);
+    Ok(())
+}
+
 /// Mic button / hotkey: listen for one request (or close the card if it's open).
 pub fn listen(app: &AppHandle) {
     if AWAKE.swap(false, Ordering::SeqCst) {
         ear::cancel();
+        PENDING.lock().unwrap_or_else(|e| e.into_inner()).take();
         show(app, false);
         return;
     }
@@ -668,6 +881,7 @@ pub fn listen(app: &AppHandle) {
     ear::arm();
     start_ear(app);
     std::thread::spawn(phrasebook);
+    std::thread::spawn(Meaning::get);
 }
 
 /// Turns the "Hey Ledge" listener on or off (Settings → General → Voice).
@@ -690,7 +904,8 @@ fn show(app: &AppHandle, on: bool) {
         if !on {
             SHOWN.store(false, Ordering::SeqCst);
             let _ = ShowWindow(h, SW_HIDE);
-            // Empty the page too: a hidden window's orb would go on turning, unseen, at 60 fps.
+            glass::hide(glass::VOICE);
+            // Empty the page too: a hidden window's light would go on moving, unseen, at 60 fps.
             let _ = w.emit("voice", ());
             return;
         }
@@ -702,15 +917,17 @@ fn show(app: &AppHandle, on: bool) {
         let (pw, ph) = ((CARD_W * s) as i32, (CARD_H * s) as i32);
         let x = (g.mon_left + g.mon_right) / 2 - pw / 2;
         let y = g.dock_top - (12.0 * s) as i32 - ph;
-        crate::flyout::acrylic(h, crate::glass::tint_at(x, y, pw, ph));
+        glass::prepare(glass::VOICE, x, y, pw, ph, s);
         let _ = SetWindowPos(h, Some(HWND_TOPMOST), x, y, pw, ph, SWP_NOACTIVATE);
+        glass::place(glass::VOICE, x, y, pw, ph, s);
         let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
+        glass::splash(glass::VOICE);
     }
 }
 
 /// The card's size in DIPs (flyout.rs creates the window at this size).
-pub const CARD_W: f64 = 420.0;
-pub const CARD_H: f64 = 84.0;
+pub const CARD_W: f64 = 460.0;
+pub const CARD_H: f64 = 124.0;
 
 #[cfg(test)]
 mod tests {

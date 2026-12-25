@@ -2,15 +2,17 @@
 //!
 //! Asleep, a tiny model listens for "Hey Ledge" whenever there's sound (silence
 //! costs next to nothing). It is deliberately eager, so what it hears needs a
-//! second opinion before Ledge lights up: the speech model has to read it as
-//! "Hey Ledge" too, or it has to match your own voice (voicematch.rs). Without
-//! one Ledge stays dark and only acts if a clear command follows.
-//! Then it listens until you pause, and writes down what you said.
+//! second opinion. Once Ledge knows your voice, that is whether it was you
+//! (voicematch.rs): anyone else, or a video, is ignored. Before that, the speech
+//! model has to read it as "Hey Ledge" too, or a clear command has to follow.
+//! Then it listens until you pause, and writes down what you said with the big
+//! speech model, which is only in memory while it's being used.
 
 use crate::speech::{RATE, Spotter, Writer};
-use crate::{intent, voicematch};
+use crate::{intent, models, voicematch};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 const SEC: usize = RATE as usize;
 const BLOCK: usize = SEC / 25; // 40 ms
@@ -26,6 +28,14 @@ pub enum Event {
     Words(String),
     /// You finished. `texts` are readings of it, best first. `sure` is false when only one model heard the wake word.
     Said { texts: Vec<String>, sure: bool, learn: Option<Vec<f32>> },
+    /// You paused: working out the words.
+    Thinking,
+    /// How loud you are, 0 to 1, while Ledge listens.
+    Level(f32),
+    /// Learning your voice: how many takes it has, and what was wrong with the last one.
+    Taught { takes: usize, note: &'static str },
+    /// Learning your voice, but nobody said anything (or the samples couldn't be saved).
+    TaughtNot(String),
     /// Awake, but nobody said anything.
     Nobody { button: bool },
     Broken(String),
@@ -45,15 +55,96 @@ struct Turn {
     live: usize,
 }
 
+/// Learning your voice: "Hey Ledge", three times.
+#[derive(Default)]
+struct Lesson {
+    takes: Vec<Vec<f32>>,
+    /// Tries at this take that weren't good enough.
+    tries: u32,
+    start: usize,
+    first: Option<usize>,
+    last: usize,
+    spoken: usize,
+}
+
+pub const TAKES: usize = 3;
+
+/// The big speech model: loaded when Ledge wakes, dropped when it's been idle.
+#[derive(Default)]
+struct Big {
+    writer: Option<Writer>,
+    loading: Option<JoinHandle<Result<Writer, String>>>,
+    used: Option<Instant>,
+    broken: bool,
+}
+
+const IDLE: Duration = Duration::from_secs(600);
+
+impl Big {
+    fn warm(&mut self) {
+        self.used = Some(Instant::now());
+        if self.writer.is_none() && self.loading.is_none() && !self.broken && models::ready() {
+            self.loading = Some(std::thread::spawn(Writer::big));
+        }
+    }
+
+    /// The model if it's in memory; `wait` for it if it's on its way.
+    fn get(&mut self, wait: bool) -> Option<&Writer> {
+        if let Some(l) = self.loading.take_if(|l| wait || l.is_finished()) {
+            match l.join().unwrap_or_else(|_| Err("it crashed".into())) {
+                Ok(w) => self.writer = Some(w),
+                Err(e) => {
+                    self.broken = true;
+                    crate::voice::log_line(&format!("big speech model: {e}"));
+                }
+            }
+        }
+        self.writer.as_ref()
+    }
+
+    fn rest(&mut self) {
+        if self.loading.is_none() && self.used.is_some_and(|t| t.elapsed() > IDLE) {
+            self.writer = None;
+        }
+    }
+}
+
+#[derive(Debug, PartialEq)]
+enum Verdict {
+    Awake,
+    /// Maybe: stay dark, act only on a clear command.
+    Wait,
+    Ignore,
+}
+
+/// Was that you saying "Hey Ledge"? `heard`: the wake word model; `strong` and
+/// `mine`: it sounds like your samples; `who`: how much the voice is yours (None
+/// until you've taught Ledge); `words`: the speech model read "Hey Ledge".
+fn judge(heard: bool, strong: bool, mine: bool, who: Option<f32>, words: bool) -> Verdict {
+    match who {
+        None if words || (heard && mine) => Verdict::Awake,
+        None => Verdict::Wait,
+        Some(w) if w >= voicematch::YOU && (heard || strong || words) => Verdict::Awake,
+        Some(w) if w >= voicematch::SURELY_YOU && mine => Verdict::Awake,
+        Some(w) if w >= voicematch::MAYBE_YOU && (words || (heard && mine)) => Verdict::Awake,
+        Some(_) => Verdict::Ignore,
+    }
+}
+
 pub struct Ear {
     spotter: Option<Spotter>,
     writer: Writer,
+    big: Big,
+    me: Option<voicematch::Identity>,
+    lesson: Option<Lesson>,
     voice: voicematch::Matcher,
     audio: Vec<f32>,
     /// Samples heard in total; `audio` ends here.
     at: usize,
     loose: Vec<f32>,
     levels: Vec<f32>,
+    /// The last few, while you talk to Ledge.
+    hushed: Vec<f32>,
     floor: f32,
     /// The spotter only runs near sound.
     alert: bool,
@@ -61,6 +152,9 @@ pub struct Ear {
     /// When your own voice last matched.
     matched: Option<usize>,
     turn: Option<Turn>,
+    /// A hit that wasn't quite convincing, to be looked at again now that the
+    /// whole phrase is in.
+    again: Option<usize>,
     misses: u32,
     doubt_until: usize,
 }
@@ -73,19 +167,25 @@ fn doubt_secs(misses: u32) -> usize {
 
 impl Ear {
     pub fn new(wake: bool) -> Result<Self, String> {
+        let me = if models::ready() { voicematch::Identity::new().inspect_err(|e| crate::voice::log_line(e)).ok() } else { None };
         Ok(Ear {
             spotter: if wake { Some(Spotter::new()?) } else { None },
             writer: Writer::new()?,
+            big: Big::default(),
+            me,
+            lesson: None,
             voice: voicematch::Matcher::default(),
             audio: Vec::new(),
             at: 0,
             loose: Vec::new(),
             levels: Vec::new(),
+            hushed: Vec::new(),
             floor: 0.001,
             alert: false,
             last_sound: 0,
             matched: None,
             turn: None,
+            again: None,
             misses: 0,
             doubt_until: 0,
         })
@@ -99,24 +199,43 @@ impl Ear {
 
     /// The button: listen for a request now.
     pub fn arm(&mut self) {
+        self.big.warm();
         self.turn = Some(Turn { start: self.at, button: true, sure: true, learn: false, first: None, last: self.at, spoken: 0, live: self.at });
+    }
+
+    /// Learn your voice.
+    pub fn teach(&mut self) -> Result<(), String> {
+        if self.spotter.is_none() {
+            self.spotter = Some(Spotter::new()?);
+        }
+        self.turn = None;
+        self.lesson = Some(Lesson { start: self.at, ..Default::default() });
+        Ok(())
     }
 
     pub fn cancel(&mut self) {
         self.turn = None;
+        self.lesson = None;
         self.settle();
     }
 
     fn settle(&mut self) {
         self.alert = false;
         self.matched = None;
+        self.again = None;
         if let Some(s) = &mut self.spotter {
             s.restart();
         }
     }
 
     pub fn busy(&self) -> bool {
-        self.turn.is_some()
+        self.turn.is_some() || self.lesson.is_some()
+    }
+
+    /// Best reading of a clip: the big model, once it's here.
+    fn read(&mut self, from: usize, to: usize, wait: bool) -> String {
+        let clip = self.clip(from, to).to_vec();
+        self.big.get(wait).unwrap_or(&self.writer).write(&clip)
     }
 
     /// A request was understood: the wake before it was real.
@@ -151,13 +270,115 @@ impl Ear {
             let mut v = self.levels.clone();
             v.sort_by(f32::total_cmp);
             self.floor = v[v.len() / 5];
+            self.hushed.clear();
+        } else {
+            // Music stops when Ledge wakes (quiet.rs): the room is as quiet as
+            // its quietest fifth of a second, or a soft voice would be missed.
+            self.hushed.push(level);
+            if self.hushed.len() > 5 {
+                self.hushed.remove(0);
+            }
+            if self.hushed.len() == 5 {
+                self.floor = self.floor.min(self.hushed.iter().copied().fold(0.0, f32::max));
+            }
         }
         if level > (self.floor * 1.6).max(0.0015) {
             self.last_sound = self.at;
         }
         let loud = level > (self.floor * 2.2).max(0.003);
+        if self.lesson.is_some() || self.turn.as_ref().is_some_and(|t| t.sure) {
+            // -52 dB to -16 dB.
+            out(Event::Level(((20.0 * level.max(1e-6).log10() + 52.0) / 36.0).clamp(0.0, 1.0)));
+        }
+        if self.lesson.is_some() {
+            return self.learn(loud, out);
+        }
         self.spot(x, out);
         self.follow(loud, out);
+    }
+
+    /// Collects one "Hey Ledge" at a time, and says what's wrong with a bad one.
+    fn learn(&mut self, loud: bool, out: &mut impl FnMut(Event)) {
+        let now = self.at;
+        let Some(l) = &mut self.lesson else { return };
+        if loud {
+            l.first.get_or_insert(now - BLOCK);
+            l.last = now;
+            l.spoken += BLOCK;
+        }
+        let Some(first) = l.first else {
+            if now - l.start > 15 * SEC {
+                self.lesson = None;
+                out(Event::TaughtNot("I didn't hear anything".into()));
+            }
+            return;
+        };
+        if now - l.last < SEC / 2 && now - first < 4 * SEC {
+            return;
+        }
+        let (last, spoken) = (l.last, l.spoken);
+        (l.first, l.spoken, l.start) = (None, 0, now);
+        if spoken < BLOCK * 6 {
+            return; // a click or a cough
+        }
+        let (from, to) = (first.saturating_sub(SEC / 4), last + SEC / 4);
+        let clip = self.clip(from, to).to_vec();
+        let note = self.fault(&clip, last - first);
+        let Some(l) = &mut self.lesson else { return };
+        if !note.is_empty() {
+            l.tries += 1;
+            crate::voice::log_line(&format!("voice setup: take {} again: {note}", l.takes.len() + 1));
+            return out(Event::Taught { takes: l.takes.len(), note });
+        }
+        l.takes.push(clip);
+        l.tries = 0;
+        let takes = l.takes.len();
+        if takes == TAKES {
+            let l = self.lesson.take().unwrap();
+            if let Err(e) = voicematch::enrol(&l.takes) {
+                return out(Event::TaughtNot(format!("Couldn't save your voice: {e}")));
+            }
+            if let Some(me) = &mut self.me {
+                me.refresh();
+            }
+            self.trusted();
+            self.settle();
+        }
+        out(Event::Taught { takes, note: "" });
+    }
+
+    /// What's wrong with a take ("" if nothing). `long`: how long you spoke.
+    fn fault(&mut self, clip: &[f32], long: usize) -> &'static str {
+        let Some(l) = &self.lesson else { return "" };
+        if long > 2 * SEC {
+            return "Just say “Hey Ledge”";
+        }
+        let edge = clip.len() / 5;
+        let mid = &clip[edge..clip.len() - edge];
+        let level = (mid.iter().map(|v| v * v).sum::<f32>() / mid.len().max(1) as f32).sqrt();
+        if level < 0.006 {
+            return "A bit louder";
+        }
+        if level < self.floor * 4.0 {
+            return "It's noisy here, try closer to the mic";
+        }
+        // Third go at the same one: that's how you say it.
+        if l.tries >= 2 {
+            return "";
+        }
+        if let (Some(me), false) = (&self.me, l.takes.is_empty()) {
+            if me.alike(&l.takes, clip).is_some_and(|s| s < voicematch::MAYBE_YOU) {
+                return "That sounded different, once more";
+            }
+        }
+        let mut x = vec![0.0; SEC / 3];
+        x.extend_from_slice(clip);
+        x.extend(vec![0.0; SEC / 2]);
+        let heard = self.spotter.as_mut().is_some_and(|s| {
+            s.restart();
+            s.hear(&x)
+        });
+        if heard || intent::after_wake(&self.writer.write(clip)).is_some() { "" } else { "Didn't catch “Hey Ledge”, once more" }
     }
 
     /// Looks for "Hey Ledge".
@@ -185,27 +406,51 @@ impl Ear {
         let strong = matches!(voice, Some((true, _)));
         // The two can report the same "Hey Ledge" a moment apart.
         if let Some(t) = &mut self.turn {
-            if self.at - t.start < SEC * 3 / 2 && (voice.is_some() || heard) && self.matched.is_some() && self.at >= self.doubt_until && (heard || t.learn) {
+            if self.at - t.start < SEC * 3 / 2 && (voice.is_some() || heard) && self.matched.is_some() && self.at >= self.doubt_until {
                 (t.sure, t.learn) = (true, false);
+                self.big.warm();
                 crate::voice::log_line("both heard \"Hey Ledge\": awake");
                 out(Event::Awake);
                 return;
             }
         }
-        if !heard && !strong {
+        let again = self.again.take_if(|t| self.at >= *t).is_some();
+        let heard = heard || again;
+        // A vague likeness is only worth a look once Ledge can tell who's talking.
+        if !heard && !strong && (voice.is_none() || !self.me.as_ref().is_some_and(|m| m.known())) {
             return;
         }
-        let read = self.writer.write(self.clip(self.at.saturating_sub(WAKE_SPAN), self.at));
+        let clip = self.clip(self.at.saturating_sub(WAKE_SPAN), self.at).to_vec();
+        let read = self.writer.write(&clip);
         let words = intent::after_wake(&read).is_some();
         let mine = self.matched.is_some_and(|m| self.at - m < SEC * 3 / 2) && self.at >= self.doubt_until;
-        let sure = words || (heard && mine);
+        let who = self.me.as_mut().and_then(|m| {
+            m.refresh();
+            m.score(&clip)
+        });
+        let verdict = judge(heard, strong, mine, who, words);
         crate::voice::log_line(&format!(
-            "maybe \"Hey Ledge\": spotter {}, your voice {}, read as \"{read}\" -> {}",
+            "maybe \"Hey Ledge\": spotter {}, sounds like yours {}, you {}, read as \"{read}\" -> {}",
             if heard { "yes" } else { "no" },
             voice.map(|(_, s)| format!("{s:.2}")).unwrap_or_else(|| if mine { "yes".into() } else { "no".into() }),
-            if sure { "awake" } else { "waiting for a command" }
+            who.map(|w| format!("{w:.2}")).unwrap_or_else(|| "not taught".into()),
+            match verdict {
+                Verdict::Awake => "awake",
+                Verdict::Wait => "waiting for a command",
+                Verdict::Ignore => "ignored",
+            }
         ));
-        self.turn = Some(Turn { start: self.at, button: false, sure, learn: if sure { words && !mine } else { heard }, first: None, last: self.at, spoken: 0, live: self.at });
+        if verdict == Verdict::Ignore {
+            if !again && who.is_some_and(|w| w > 0.2) {
+                self.again = Some(self.at + SEC / 4);
+            }
+            return;
+        }
+        let sure = verdict == Verdict::Awake;
+        if sure {
+            self.big.warm();
+        }
+        self.turn = Some(Turn { start: self.at, button: false, sure, learn: sure && !mine && who.is_some_and(|w| w >= voicematch::YOU), first: None, last: self.at, spoken: 0, live: self.at });
         if sure {
             out(Event::Awake);
         }
@@ -249,7 +494,7 @@ impl Ear {
             if t.sure && now - t.live > SEC / 2 {
                 t.live = now;
                 let start = t.start;
-                let text = self.writer.write(self.clip(first.saturating_sub(SEC / 4).max(start.saturating_sub(SEC / 10)), now));
+                let text = self.read(first.saturating_sub(SEC / 4).max(start.saturating_sub(SEC / 10)), now, false);
                 if !text.is_empty() {
                     out(Event::Words(text));
                 }
@@ -258,10 +503,14 @@ impl Ear {
         }
         let t = self.turn.take().unwrap();
         let end = t.last + SEC / 4;
+        if t.sure {
+            self.big.warm();
+            out(Event::Thinking);
+        }
         let (mut texts, mut spare) = (Vec::new(), Vec::new());
         // In one breath with the wake word: read it whole, then cut the wake word off.
         if !t.button && first - t.start < SEC * 4 / 5 {
-            let all = self.writer.write(self.clip(t.start.saturating_sub(WAKE_SPAN), end));
+            let all = self.read(t.start.saturating_sub(WAKE_SPAN), end, t.sure);
             match intent::after_wake(&all) {
                 Some(rest) => texts.push(rest),
                 // It misread the wake word ("Hey, let's pause the music"): try without the first words.
@@ -271,7 +520,7 @@ impl Ear {
                 }
             }
         }
-        texts.push(self.writer.write(self.clip(first.saturating_sub(SEC / 4).max(t.start.saturating_sub(SEC / 10)), end)));
+        texts.push(self.read(first.saturating_sub(SEC / 4).max(t.start.saturating_sub(SEC / 10)), end, t.sure));
         texts.append(&mut spare);
         texts.retain(|s| !s.trim().is_empty());
         let learn = (t.sure && t.learn).then(|| self.clip(t.start.saturating_sub(WAKE_SPAN), t.start).to_vec());
@@ -286,6 +535,8 @@ static WAKE: AtomicBool = AtomicBool::new(false);
 static ARM: AtomicBool = AtomicBool::new(false);
 static CANCEL: AtomicBool = AtomicBool::new(false);
 static TRUST: AtomicBool = AtomicBool::new(false);
+static TEACH: AtomicBool = AtomicBool::new(false);
+static RELOAD: AtomicBool = AtomicBool::new(false);
 static RUNNING: AtomicBool = AtomicBool::new(false);
 
 pub fn set_wake(on: bool) {
@@ -298,8 +549,20 @@ pub fn arm() {
     ARM.store(true, Ordering::SeqCst);
 }
 
+/// Learn your voice: "Hey Ledge", three times.
+pub fn teach() {
+    CANCEL.store(false, Ordering::SeqCst);
+    TEACH.store(true, Ordering::SeqCst);
+}
+
+/// New models are here: start over with them.
+pub fn reload() {
+    RELOAD.store(true, Ordering::SeqCst);
+}
+
 pub fn cancel() {
     ARM.store(false, Ordering::SeqCst);
+    TEACH.store(false, Ordering::SeqCst);
     CANCEL.store(true, Ordering::SeqCst);
 }
 
@@ -308,7 +571,7 @@ pub fn trusted() {
 }
 
 fn wanted() -> bool {
-    WAKE.load(Ordering::SeqCst) || ARM.load(Ordering::SeqCst)
+    WAKE.load(Ordering::SeqCst) || ARM.load(Ordering::SeqCst) || TEACH.load(Ordering::SeqCst)
 }
 
 /// Starts the listening thread unless it's running. It ends (and frees the
@@ -323,12 +586,13 @@ pub fn ensure(on: impl Fn(Event) + Send + 'static) {
         }
         loop {
             while wanted() {
-                let asked = ARM.load(Ordering::SeqCst);
+                let asked = ARM.load(Ordering::SeqCst) || TEACH.load(Ordering::SeqCst);
                 if let Err(e) = session(&on) {
                     crate::voice::log_line(&format!("listening stopped: {e}"));
                     // Once for the button; the wake word just keeps trying.
                     if asked || ARM.swap(false, Ordering::SeqCst) {
                         ARM.store(false, Ordering::SeqCst);
+                        TEACH.store(false, Ordering::SeqCst);
                         on(Event::Broken(e));
                     }
                     for _ in 0..50 {
@@ -383,6 +647,7 @@ fn session(on: &impl Fn(Event)) -> Result<(), String> {
         let _stop = Stop(client.clone());
 
         let wake = WAKE.load(Ordering::SeqCst);
+        RELOAD.store(false, Ordering::SeqCst);
         let mut ear = Ear::new(wake)?;
         if wake {
             voicematch::ensure_loaded();
@@ -399,8 +664,11 @@ fn session(on: &impl Fn(Event)) -> Result<(), String> {
                 ear.trusted();
             }
             // Turned on or off in Settings: start over with the right models.
-            if WAKE.load(Ordering::SeqCst) != wake && !ear.busy() {
+            if !ear.busy() && (WAKE.load(Ordering::SeqCst) != wake || RELOAD.swap(false, Ordering::SeqCst)) {
                 return Ok(());
+            }
+            if TEACH.swap(false, Ordering::SeqCst) {
+                ear.teach()?;
             }
             if ARM.swap(false, Ordering::SeqCst) {
                 ear.arm();
@@ -410,6 +678,9 @@ fn session(on: &impl Fn(Event)) -> Result<(), String> {
             }
             // Follow a newly chosen default microphone.
             ticks += 1;
+            if ticks % 1000 == 0 && !ear.busy() {
+                ear.big.rest();
+            }
             if ticks % 200 == 0 && !ear.busy() && en.GetDefaultAudioEndpoint(eCapture, eConsole).is_ok_and(|d| id(&d) != mine) {
                 return Ok(());
             }
@@ -441,6 +712,23 @@ fn session(on: &impl Fn(Event)) -> Result<(), String> {
 mod tests {
     use super::*;
     use crate::voicematch::read_wav;
+
+    #[test]
+    fn only_wakes_for_you_once_it_knows_your_voice() {
+        use Verdict::*;
+        // Not taught yet: the words decide.
+        assert_eq!(judge(true, false, false, None, true), Awake);
+        assert_eq!(judge(true, false, false, None, false), Wait);
+        // Taught: a video saying it word for word is ignored, you mumbling it isn't.
+        assert_eq!(judge(true, false, false, Some(0.12), true), Ignore);
+        assert_eq!(judge(true, false, false, Some(0.55), false), Awake);
+        assert_eq!(judge(false, true, true, Some(0.55), false), Awake);
+        // Perhaps you: the words or the way you say it have to agree.
+        assert_eq!(judge(true, false, false, Some(0.41), false), Ignore);
+        assert_eq!(judge(true, false, false, Some(0.41), true), Awake);
+        assert_eq!(judge(false, false, true, Some(0.46), false), Ignore);
+        assert_eq!(judge(false, false, true, Some(0.7), false), Awake);
+    }
 
     #[test]
     fn wakes_that_lead_nowhere_grow_rarer() {
@@ -489,7 +777,7 @@ mod tests {
                             line += " AWAKE";
                         }
                         Event::Said { texts, sure, .. } => {
-                            let u = texts.iter().find_map(|t| book.understand(t)).filter(|u| sure || (u.exact && !u.actions.iter().any(intent::risky)));
+                            let u = crate::voice::make_out(&book, &texts, sure).map(|(_, u)| u);
                             did = u.is_some();
                             line += &format!(" {texts:?} -> {:?}", u.map(|u| u.actions));
                         }

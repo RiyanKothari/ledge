@@ -140,9 +140,9 @@ pub fn create(app: &AppHandle) -> tauri::Result<()> {
     frosted(&t, true);
     let p = builder(app, "preview", "Ledge previews").inner_size(400.0, 200.0).shadow(false).build()?;
     fluid(&p, glass::PREVIEW, true);
-    // The voice card: the same frosted glass as the Wi-Fi and calendar panels.
-    let v = builder(app, "voice", "Ledge voice").inner_size(crate::voice::CARD_W, crate::voice::CARD_H).build()?;
-    frosted(&v, true);
+    // The voice card: the same glass as the panels.
+    let v = builder(app, "voice", "Ledge voice").inner_size(crate::voice::CARD_W, crate::voice::CARD_H).shadow(false).build()?;
+    fluid(&v, glass::VOICE, true);
     // The flyout stops painting while hidden; the banner and preview pages are
     // static, and toggling their web view's visibility left them blank when
     // they were shown with Win32.

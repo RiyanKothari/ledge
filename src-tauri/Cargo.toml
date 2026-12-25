@@ -1,6 +1,6 @@
 [package]
 name = "ledge"
-version = "0.12.0"
+version = "0.13.0"
 description = "A smart dock that replaces the Windows 11 taskbar, with live widgets"
 edition = "2024"
 rust-version = "1.90"
@@ -58,6 +58,7 @@ windows = { version = "0.62.2", features = [
   "Win32_Media_Audio",
   "Win32_Media_Audio_Endpoints",
   "Win32_Security",
+  "Win32_Security_Cryptography",
   "Win32_Media_KernelStreaming",
   "Win32_NetworkManagement_IpHelper",
   "Win32_NetworkManagement_WiFi",

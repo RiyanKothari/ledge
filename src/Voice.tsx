@@ -1,126 +1,138 @@
+import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { useEffect, useRef, useState } from "react";
 import { useAppearance, useConfig } from "./ipc";
 
 type VoiceState = {
-  state: "listening" | "done" | "unknown" | "error";
+  state: "listening" | "thinking" | "ask" | "done" | "unknown" | "error" | "teach";
   heard: string;
   said: string;
   detail: string;
   icon: string;
+  undo: boolean;
+  takes: number;
 };
 
-/** Petals of light: [path, colour], each turning on its own around the centre. */
-const PETALS: [string, string][] = [
-  ["M52 48 C30 20 4 28 7 52 C10 76 38 72 52 48Z", "#ff3d7f"],
-  ["M48 52 C66 76 96 70 93 47 C90 24 62 30 48 52Z", "#2fd8ff"],
-  ["M50 50 C34 30 48 6 72 10 C92 14 88 42 50 50Z", "#33e6b5"],
-  ["M50 50 C76 50 90 78 68 90 C48 100 40 70 50 50Z", "#a46bff"],
-  ["M50 50 C40 64 12 64 15 82 C18 96 54 90 50 50Z", "#4d7dff"],
-  ["M8 62 C30 40 70 34 94 42 C70 48 32 52 8 62Z", "#6ff5d2"],
-]
+const COLOURS = ["55,217,195", "63,157,255", "122,107,255", "199,98,242", "255,111,159"];
+const TAKES = 3;
 
-/** A dark glass sphere holding translucent petals of colour around a bright
- *  core. The petals turn while listening, swell as your words come in, and
- *  settle once Ledge answers. */
-function Orb({ state, hot }: { state: string; hot: boolean }) {
-  return (
-    <div className={`vorb ${state}${hot ? " hot" : ""}`}>
-      <svg viewBox="0 0 100 100" aria-hidden="true">
-        <defs>
-          <radialGradient id="vsph" cx="50%" cy="52%" r="50%">
-            <stop offset="0" stopColor="#14213d" />
-            <stop offset="0.62" stopColor="#0a1023" />
-            <stop offset="1" stopColor="#0c2236" />
-          </radialGradient>
-          <linearGradient id="vrim" x1="85%" y1="10%" x2="10%" y2="90%">
-            <stop offset="0" stopColor="#2ee6c8" />
-            <stop offset="0.5" stopColor="#7a5cff" />
-            <stop offset="1" stopColor="#ff3d7f" />
-          </linearGradient>
-          {PETALS.map(([, c], i) => (
-            <radialGradient key={i} id={`vp${i}`} gradientUnits="userSpaceOnUse" cx="50" cy="50" r="42">
-              <stop offset="0" stopColor="#ffffff" stopOpacity="0.95" />
-              <stop offset="0.3" stopColor={c} stopOpacity="0.8" />
-              <stop offset="1" stopColor={c} stopOpacity="0.38" />
-            </radialGradient>
-          ))}
-          <radialGradient id="vcore" cx="50%" cy="50%" r="50%">
-            <stop offset="0" stopColor="#fff" />
-            <stop offset="0.35" stopColor="#fff" stopOpacity="0.85" />
-            <stop offset="1" stopColor="#dbe8ff" stopOpacity="0" />
-          </radialGradient>
-          <linearGradient id="vgloss" x1="0" y1="0" x2="0" y2="1">
-            <stop offset="0" stopColor="#fff" stopOpacity="0.3" />
-            <stop offset="1" stopColor="#fff" stopOpacity="0" />
-          </linearGradient>
-          <filter id="vsoft" x="-20%" y="-20%" width="140%" height="140%">
-            <feGaussianBlur stdDeviation="1.8" />
-          </filter>
-          <filter id="vrimblur" x="-20%" y="-20%" width="140%" height="140%">
-            <feGaussianBlur stdDeviation="3.2" />
-          </filter>
-          <clipPath id="vclip">
-            <circle cx="50" cy="50" r="46" />
-          </clipPath>
-        </defs>
-        <circle cx="50" cy="50" r="46" fill="url(#vsph)" />
-        <g clipPath="url(#vclip)">
-          <circle cx="50" cy="50" r="44" fill="none" stroke="url(#vrim)" strokeWidth="10" opacity="0.9" filter="url(#vrimblur)" />
-          {PETALS.map(([d], i) => (
-            <g key={i} className={`pt p${i + 1}`}>
-              <path d={d} fill={`url(#vp${i})`} fillOpacity="0.62" />
-            </g>
-          ))}
-          <g className="core">
-            <circle cx="50" cy="50" r="17" fill="url(#vcore)" />
-            <ellipse cx="50" cy="50" rx="15" ry="1.3" fill="#fff" opacity="0.7" transform="rotate(-28 50 50)" filter="url(#vsoft)" />
-            <ellipse cx="50" cy="50" rx="11" ry="1.1" fill="#fff" opacity="0.55" transform="rotate(38 50 50)" filter="url(#vsoft)" />
-          </g>
-          <ellipse cx="40" cy="20" rx="24" ry="11" fill="url(#vgloss)" />
-        </g>
-        <circle cx="50" cy="50" r="45.6" fill="none" stroke="rgba(255,255,255,0.3)" strokeWidth="0.8" />
-      </svg>
-    </div>
-  );
-}
-
-/** The voice card above the dock: the orb, what Ledge heard, then its answer. */
-export default function Voice() {
-  const [cfg] = useConfig();
-  useAppearance(cfg?.appearance);
-  const [v, setV] = useState<VoiceState | null>(null);
-  const [hot, setHot] = useState(false);
-  const cool = useRef<number>(0);
+/** Light along the bottom edge of the card. It rises with your voice, sweeps
+ *  along the edge while Ledge works out the words, and rests low once it has
+ *  answered. */
+function Edge({ state }: { state: VoiceState["state"] }) {
+  const ref = useRef<HTMLCanvasElement>(null);
+  const mode = useRef(state);
+  mode.current = state;
+  const level = useRef(0);
   useEffect(() => {
-    const off = listen<VoiceState | null>("voice", (e) => {
-      const next = e.payload;
-      if (!next) return setV(null); // the card was hidden
-      setV((prev) => {
-        // New words while listening: the orb swells for a moment.
-        if (next.state === "listening" && prev?.state === "listening" && prev.said !== next.said) {
-          setHot(true);
-          window.clearTimeout(cool.current);
-          cool.current = window.setTimeout(() => setHot(false), 450);
-        }
-        return next;
-      });
-    });
+    const off = listen<number>("voice-level", (e) => (level.current = e.payload));
     return () => {
       off.then((f) => f());
     };
   }, []);
+  useEffect(() => {
+    const c = ref.current;
+    const g = c?.getContext("2d");
+    if (!c || !g) return;
+    const still = !!document.documentElement.dataset.motion && document.documentElement.dataset.motion !== "full";
+    let frame = 0;
+    let rise = 0;
+    let glow = 0;
+    let last = performance.now();
+    const draw = (now: number) => {
+      const dt = Math.min(0.05, (now - last) / 1000);
+      last = now;
+      const s = mode.current;
+      const hearing = s === "listening" || s === "teach" || s === "ask";
+      const dull = s === "unknown" || s === "error";
+      const want = hearing ? 0.24 + level.current * 0.76 : s === "thinking" ? 0.3 : 0.14;
+      // Quick to rise, slow to fall, like a level meter.
+      rise += (want - rise) * (still ? 1 : 1 - Math.exp(-dt * (want > rise ? 16 : 5)));
+      glow += ((dull ? 0.35 : 1) - glow) * (still ? 1 : 1 - Math.exp(-dt * 6));
+      const k = window.devicePixelRatio || 1;
+      const [w, h] = [c.clientWidth, c.clientHeight];
+      if (c.width !== Math.round(w * k)) [c.width, c.height] = [Math.round(w * k), Math.round(h * k)];
+      g.setTransform(k, 0, 0, k, 0, 0);
+      g.clearRect(0, 0, w, h);
+      g.globalCompositeOperation = "lighter";
+      const t = still ? 0 : now / 1000;
+      const sweep = s === "thinking" && !still ? (Math.sin(t * 3.2) + 1) / 2 : -1;
+      COLOURS.forEach((rgb, i) => {
+        const home = (i + 0.5) / COLOURS.length;
+        const x = w * (sweep < 0 ? home + 0.05 * Math.sin(t * (0.5 + i * 0.13) + i * 1.9) : sweep * 0.86 + 0.07 + (home - 0.5) * 0.34);
+        const r = h * rise * (0.86 + 0.24 * Math.sin(t * (1.1 + i * 0.27) + i * 2.3));
+        const wide = w * (sweep < 0 ? 0.25 : 0.16);
+        g.save();
+        g.translate(x, h);
+        g.scale(wide, Math.max(4, r));
+        const p = g.createRadialGradient(0, 0, 0, 0, 0, 1);
+        p.addColorStop(0, `rgba(${rgb},${0.62 * glow})`);
+        p.addColorStop(0.45, `rgba(${rgb},${0.24 * glow})`);
+        p.addColorStop(1, `rgba(${rgb},0)`);
+        g.fillStyle = p;
+        g.fillRect(-1, -1, 2, 1);
+        g.restore();
+      });
+      const line = g.createLinearGradient(0, 0, w, 0);
+      COLOURS.forEach((rgb, i) => line.addColorStop(i / (COLOURS.length - 1), `rgba(${rgb},${0.9 * glow})`));
+      g.fillStyle = line;
+      g.fillRect(0, h - 2.5, w, 2.5);
+      if (!still) frame = requestAnimationFrame(draw);
+    };
+    frame = requestAnimationFrame(draw);
+    return () => cancelAnimationFrame(frame);
+    // `state` restarts it for people who turned motion off: one drawing per state.
+  }, [state]);
+  return <canvas ref={ref} className="vedge" aria-hidden="true" />;
+}
+
+/** The voice card above the dock: your words as you say them, then what Ledge did. */
+export default function Voice() {
+  const [cfg] = useConfig();
+  useAppearance(cfg?.appearance);
+  const [v, setV] = useState<VoiceState | null>(null);
+  useEffect(() => {
+    const offs = [
+      listen<VoiceState | null>("voice", (e) => setV(e.payload)), // null: the card was hidden
+      listen("voice-thinking", () => setV((p) => p && { ...p, state: "thinking" })),
+    ];
+    return () => offs.forEach((o) => o.then((f) => f()));
+  }, []);
   if (!v) return null;
-  const listening = v.state === "listening";
-  const top = listening ? "Ledge is listening" : v.heard ? `“${v.heard}”` : "Ledge";
+  const top =
+    v.state === "listening" ? "Listening" : v.state === "thinking" ? "One moment" : v.state === "teach" ? (v.takes < TAKES ? v.heard : "Voice learned") : v.heard ? `“${v.heard}”` : "Ledge";
+  // Words growing as you speak shouldn't blink; a new state fades in.
+  const live = v.state === "listening" || v.state === "thinking" ? "live" : `${v.state}:${v.said}:${v.takes}`;
   return (
-    <div className={`vcard ${v.state}`}>
-      <Orb state={v.state} hot={hot} />
-      <div className="vtext" key={`${v.state}:${v.said}`}>
+    <div className={`vcard ${v.state}`} role="status">
+      <Edge state={v.state} />
+      <div className="vtext" key={live}>
         <small>{top}</small>
-        <b>{v.said}</b>
+        <b className={v.said === "Listening…" ? "hint" : undefined}>{v.said}</b>
         {v.detail && <span>{v.detail}</span>}
       </div>
+      {v.state === "teach" && (
+        <div className="vdots" aria-hidden="true">
+          {Array.from({ length: TAKES }, (_, i) => (
+            <i key={i} className={i < v.takes ? "on" : i === v.takes ? "now" : ""} />
+          ))}
+        </div>
+      )}
+      {v.state === "done" && v.undo && (
+        <button className="vbtn" onClick={() => invoke("voice_undo")}>
+          Undo
+        </button>
+      )}
+      {v.state === "ask" && (
+        <div className="vbtns">
+          <button className="vbtn" onClick={() => invoke("voice_answer", { yes: false })}>
+            No
+          </button>
+          <button className="vbtn yes" onClick={() => invoke("voice_answer", { yes: true })}>
+            Yes
+          </button>
+        </div>
+      )}
     </div>
   );
 }

@@ -22,10 +22,13 @@ mod panels;
 mod phone;
 mod portfolio;
 mod preview;
+mod quiet;
 mod shell;
 mod system;
 mod taskbar;
 mod tray;
+mod meaning;
+mod models;
 mod voice;
 mod voicematch;
 mod ear;
@@ -73,6 +76,9 @@ fn save_config(app: AppHandle, mut cfg: Config) -> Res<Config> {
     config::save(&cfg)?;
     if old.wake_word != cfg.wake_word {
         voice::set_wake(&app, cfg.wake_word);
+        if cfg.wake_word {
+            models::download(&app);
+        }
     }
     if old.win_number_keys != cfg.win_number_keys {
         keys::set_enabled(cfg.win_number_keys);
@@ -530,10 +536,34 @@ async fn open_settings(app: AppHandle, tab: Option<String>) -> Res<()> {
 /// The section Settings should open on (set by a "Connect…" link elsewhere).
 static SETTINGS_TAB: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
-/// (samples of your voice, the folder they're in) for Settings → Voice.
+/// Learn your voice: Ledge asks for "Hey Ledge" three times.
 #[tauri::command]
-fn voice_samples() -> (usize, String) {
-    (voicematch::sample_count(), voicematch::dir().to_string_lossy().to_string())
+fn voice_teach(app: AppHandle) -> Res<()> {
+    voice::teach(&app)
+}
+
+#[tauri::command]
+fn voice_forget(app: AppHandle) {
+    voicematch::forget();
+    hub::publish(&app, "voice-samples", &voicematch::sample_count());
+}
+
+/// The card's Undo button.
+#[tauri::command]
+fn voice_undo(app: AppHandle) {
+    std::thread::spawn(move || voice::undo(&app));
+}
+
+/// The card's Yes and No.
+#[tauri::command]
+fn voice_answer(app: AppHandle, yes: bool) {
+    std::thread::spawn(move || voice::answer_card(&app, yes));
+}
+
+/// Downloads the voice models (or stops doing so).
+#[tauri::command]
+fn voice_models(app: AppHandle, on: bool) {
+    if on { models::download(&app) } else { models::cancel() }
 }
 
 #[tauri::command]
@@ -603,6 +633,7 @@ fn already_running() -> bool {
 }
 
 pub fn restore_taskbar_and_exit() -> ! {
+    quiet::recover();
     taskbar::restore();
     taskbar::show_now();
     std::thread::sleep(std::time::Duration::from_millis(1000));
@@ -695,12 +726,17 @@ pub fn run() {
             preview_hover,
             open_settings,
             settings_tab_take,
-            voice_samples,
+            voice_teach,
+            voice_forget,
+            voice_undo,
+            voice_answer,
+            voice_models,
             quit,
         ])
         .setup(|app| {
             let _ = APP.set(app.handle().clone());
             shell::start();
+            std::thread::spawn(quiet::recover);
             apply_autostart(config::get().start_with_windows);
             if config::get().pins.is_none() {
                 let pins = shell::run(shell::import_taskbar_pins).unwrap_or_default();
@@ -738,6 +774,8 @@ pub fn run() {
             if !config::get().onboarded {
                 let _ = open_welcome_window(&h);
             }
+            models::start(app.handle());
+            hub::publish(app.handle(), "voice-samples", &voicematch::sample_count());
             if config::get().wake_word {
                 // After the app list is warm, so "Hey Ledge, open …" knows your apps.
                 let hw = h.clone();
@@ -778,6 +816,7 @@ pub fn run() {
         .expect("error while building Ledge")
         .run(|_app, ev| {
             if let RunEvent::Exit = ev {
+                quiet::stop();
                 appbar::unregister();
                 taskbar::restore();
                 // Let maximized windows grow back into the freed strip

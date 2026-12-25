@@ -4,6 +4,7 @@ import { useEffect, useState } from "react";
 import { StartGlyph } from "./components/glyphs";
 import { call, useAppearance, useConfig, type Config } from "./ipc";
 import { ACCENTS, STYLES } from "./looks";
+import VoiceSetup from "./VoiceSetup";
 
 const STEPS = ["Welcome", "Your taskbar", "Make it yours", "Voice", "Connect", "You're set"] as const;
 
@@ -148,7 +149,7 @@ export default function Welcome() {
               Press <kbd>{voiceKey || "the mic"}</kbd> or the mic on the dock and say a command. Recognised on this PC — your voice is never sent anywhere.
             </p>
             <div className="w-cards small">
-              {["“Open WhatsApp”", "“Pause” · “Next song”", "“Volume 40”", "“Do not disturb on”", "“Show my calendar”", "“Wi-Fi off”"].map((t) => (
+              {["“Open WhatsApp”", "“Pause” · “Next song”", "“Volume 40”", "“Do not disturb on”", "“Show my calendar”", "“It's too loud”"].map((t) => (
                 <div key={t}>
                   <span>{t}</span>
                 </div>
@@ -161,11 +162,12 @@ export default function Welcome() {
                 label="Listen for “Hey Ledge”"
                 hint="Say “Hey Ledge, open Chrome” without pressing anything. Keeps the microphone on while enabled."
               />
+              {cfg.wakeWord && <VoiceSetup />}
             </div>
             <button className="w-try" onClick={() => call.listen()}>
               Try it now
             </button>
-            <p className="w-note">Needs English speech recognition in Windows (Settings → Time & language → Speech) and the microphone allowed for desktop apps.</p>
+            <p className="w-note">Speak English, and let desktop apps use the microphone (Windows Settings → Privacy & security → Microphone).</p>
           </>
         )}
 

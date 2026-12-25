@@ -1,17 +1,18 @@
-//! Voice match: recognises *your* "Hey Ledge" from samples of your voice.
+//! Voice match: recognises *your* "Hey Ledge" from samples of your voice, which
+//! you give by saying it three times (Settings > Voice, or the welcome tour).
 //!
-//! A wake word model is generic; quick or accented "Hey Ledge" can come out as
-//! "village". This turns the microphone stream (ear.rs) into MFCC features and,
-//! ten times a second, compares the last 1.2 s with your samples using dynamic
-//! time warping. On its own a match only makes Ledge pay attention; together
-//! with the wake word model it wakes Ledge. Samples live in
-//! %APPDATA%\Ledge\voice\*.wav; Ledge adds one whenever you woke it and gave a
-//! command but this missed it, so it keeps learning your voice. Nothing is
-//! uploaded.
+//! Two parts. `Identity` asks "is this you?": a voiceprint model compares who is
+//! talking with your samples. `Matcher` asks "is this how you say it?": a wake
+//! word model is generic, and a quick or accented "Hey Ledge" can come out as
+//! "village", so this compares the microphone stream with your samples using
+//! dynamic time warping. Samples live in %APPDATA%\Ledge\voice\*.wav; Ledge adds
+//! one now and then when it had to work to recognise you. Nothing is uploaded.
 
 use crate::config;
+use crate::speech::Printer;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 pub const SR: usize = 16_000;
 const HOP: usize = 160; // 10 ms
@@ -265,6 +266,9 @@ pub fn calibrate(clips: &[Vec<f64>]) -> Option<(f64, f64)> {
 // ---------- samples on disk ----------
 
 pub fn dir() -> PathBuf {
+    if let Some(d) = std::env::var_os("LEDGE_VOICE_DIR") {
+        return d.into();
+    }
     config::dir().join("voice")
 }
 
@@ -344,7 +348,140 @@ pub fn reload() -> usize {
         None => log(&format!("voice match off: needs 3 clear samples in {} (has {n})", dir().display())),
     }
     *MODEL.lock().unwrap_or_else(|e| e.into_inner()) = model;
+    VERSION.fetch_add(1, Ordering::SeqCst);
     n
+}
+
+/// Goes up whenever the samples change.
+static VERSION: AtomicU32 = AtomicU32::new(0);
+
+pub fn version() -> u32 {
+    VERSION.load(Ordering::SeqCst)
+}
+
+// ---------- is it you? ----------
+
+/// Your voiceprint: the average of your samples' prints.
+pub struct Identity {
+    printer: Printer,
+    centre: Option<Vec<f32>>,
+    version: u32,
+}
+
+/// At least this alike counts as you. In tests the same voice scored 0.50 or
+/// more (usually 0.73), other voices 0.38 at most (usually 0.28).
+pub const YOU: f32 = 0.45;
+/// Enough when the words were clearly "Hey Ledge" too (a cold, a whisper, across the room).
+pub const MAYBE_YOU: f32 = 0.40;
+/// Enough even if it only vaguely sounded like your "Hey Ledge".
+pub const SURELY_YOU: f32 = 0.55;
+
+/// Just the speech in a clip. Silence around half a second of words drowns out
+/// whose voice it is, so it has to go, from the samples and from what's heard.
+fn speech_in(clip: &[f32]) -> &[f32] {
+    const N: usize = SR / 50; // 20 ms
+    let level: Vec<f32> = clip.chunks_exact(N).map(|c| (c.iter().map(|v| v * v).sum::<f32>() / N as f32).sqrt()).collect();
+    let mut by_size = level.clone();
+    by_size.sort_by(f32::total_cmp);
+    let Some(top) = by_size.get(by_size.len() * 9 / 10) else { return clip };
+    let loud = |v: &f32| *v > top * 0.06; // within 24 dB of the loudest
+    match (level.iter().position(loud), level.iter().rposition(loud)) {
+        (Some(a), Some(b)) if b - a >= 12 => &clip[a * N..(b + 1) * N],
+        _ => clip,
+    }
+}
+
+impl Identity {
+    pub fn new() -> Result<Self, String> {
+        let mut me = Identity { printer: Printer::new()?, centre: None, version: 0 };
+        me.refresh();
+        Ok(me)
+    }
+
+    /// Picks up new samples.
+    pub fn refresh(&mut self) {
+        let now = version();
+        if self.version == now && self.centre.is_some() {
+            return;
+        }
+        self.version = now;
+        let clips: Vec<Vec<f32>> = sample_files().iter().filter_map(|p| read_wav(p)).map(|c| c.iter().map(|v| (*v / 32768.0) as f32).collect()).collect();
+        self.centre = if clips.len() >= 3 { self.centre_of(&clips) } else { None };
+    }
+
+    fn centre_of(&self, clips: &[Vec<f32>]) -> Option<Vec<f32>> {
+        let prints: Vec<Vec<f32>> = clips.iter().filter_map(|c| self.printer.print(speech_in(c))).collect();
+        let mut sum = vec![0f32; prints.first()?.len()];
+        prints.iter().for_each(|p| sum.iter_mut().zip(p).for_each(|(a, b)| *a += b));
+        let len = sum.iter().map(|a| a * a).sum::<f32>().sqrt().max(1e-9);
+        sum.iter_mut().for_each(|a| *a /= len);
+        Some(sum)
+    }
+
+    /// You've given samples.
+    pub fn known(&self) -> bool {
+        self.centre.is_some()
+    }
+
+    /// How much `clip` sounds like the person in `others`.
+    pub fn alike(&self, others: &[Vec<f32>], clip: &[f32]) -> Option<f32> {
+        let p = self.printer.print(speech_in(clip))?;
+        Some(self.centre_of(others)?.iter().zip(&p).map(|(a, b)| a * b).sum())
+    }
+
+    /// How much the voice in `clip` is yours (-1 to 1); None until you've given samples.
+    pub fn score(&self, clip: &[f32]) -> Option<f32> {
+        let centre = self.centre.as_ref()?;
+        let (a, b) = phrase(clip).unwrap_or((0, clip.len()));
+        let p = self.printer.print(speech_in(&clip[a..b]))?;
+        Some(p.iter().zip(centre).map(|(x, y)| x * y).sum())
+    }
+}
+
+/// Where the last thing said in `clip` starts and ends, bridging gaps under 250 ms.
+pub fn phrase(clip: &[f32]) -> Option<(usize, usize)> {
+    let audio: Vec<f64> = clip.iter().map(|v| *v as f64 * 32768.0).collect();
+    if audio.len() < SR / 2 {
+        return None;
+    }
+    let (_, e) = features(&audio);
+    let v = voiced(&e, percentile(&e, 0.1));
+    let end = v.iter().rposition(|&b| b)?;
+    let (mut start, mut gap) = (end, 0);
+    for i in (0..end).rev() {
+        if v[i] {
+            start = i;
+            gap = 0;
+        } else {
+            gap += 1;
+            if gap > 25 {
+                break;
+            }
+        }
+    }
+    (end - start >= 25).then(|| ((start * HOP).saturating_sub(SR / 20), (end * HOP + WIN + SR / 20).min(audio.len())))
+}
+
+/// Your three answers to "say Hey Ledge", in place of any earlier samples.
+pub fn enrol(clips: &[Vec<f32>]) -> Result<(), String> {
+    let d = dir();
+    std::fs::create_dir_all(&d).map_err(|e| e.to_string())?;
+    let old = sample_files();
+    let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
+    for (i, c) in clips.iter().enumerate() {
+        let audio: Vec<f64> = c.iter().map(|v| *v as f64 * 32768.0).collect();
+        write_wav(&d.join(format!("me-{stamp}-{}.wav", i + 1)), &audio).map_err(|e| e.to_string())?;
+    }
+    // Only now that the new ones are safely there.
+    old.iter().for_each(|p| _ = std::fs::remove_file(p));
+    reload();
+    Ok(())
+}
+
+/// Forgets your voice.
+pub fn forget() {
+    sample_files().iter().for_each(|p| _ = std::fs::remove_file(p));
+    reload();
 }
 
 pub fn sample_count() -> usize {
@@ -414,32 +551,7 @@ impl Matcher {
 /// Saves a "Hey Ledge" (if the clip ends in a short phrase) as a new sample, keeping at most MAX_AUTO learned ones, and rebuilds the model.
 pub fn learn(clip: &[f32]) -> bool {
     let audio: Vec<f64> = clip.iter().map(|v| *v as f64 * 32768.0).collect();
-    if audio.len() < SR {
-        return false;
-    }
-    let (_, e) = features(&audio);
-    let v = voiced(&e, percentile(&e, 0.1));
-    // the last voiced run, bridging gaps under 250 ms
-    let Some(end) = v.iter().rposition(|&b| b) else { return false };
-    let mut start = end;
-    let mut gap = 0;
-    for i in (0..end).rev() {
-        if v[i] {
-            start = i;
-            gap = 0;
-        } else {
-            gap += 1;
-            if gap > 25 {
-                break;
-            }
-        }
-    }
-    let frames = end - start;
-    if !(30..=130).contains(&frames) {
-        return false;
-    }
-    let a = (start * HOP).saturating_sub(SR / 20);
-    let b = ((end * HOP) + WIN + SR / 20).min(audio.len());
+    let Some((a, b)) = phrase(clip).filter(|(a, b)| (SR * 3 / 10..=SR * 14 / 10).contains(&(b - a))) else { return false };
     let _ = std::fs::create_dir_all(dir());
     let name = format!("learned-{}.wav", chrono::Local::now().format("%Y%m%d-%H%M%S"));
     if write_wav(&dir().join(&name), &audio[a..b]).is_err() {
@@ -496,6 +608,46 @@ mod tests {
         assert!(best_in_stream(&[t.clone()], &sweep) < best_in_stream(&[t], &tone(700.0, 0.6)));
     }
 
+    #[test]
+    fn finds_the_phrase_in_a_clip() {
+        let mut x = vec![0f64; SR / 2];
+        x.extend(tone(500.0, 0.6));
+        x.extend(vec![0f64; SR / 2]);
+        let x: Vec<f32> = x.iter().enumerate().map(|(i, v)| (*v / 32768.0) as f32 + if i % 2 == 0 { 1e-4 } else { -1e-4 }).collect();
+        let (a, b) = phrase(&x).expect("a phrase");
+        assert!((SR * 4 / 10..=SR / 2).contains(&a) && (SR * 11 / 10..=SR * 13 / 10).contains(&b), "{a} {b}");
+        assert_eq!(phrase(&vec![0.0; SR]), None);
+    }
+
+    #[test]
+    fn leaves_only_the_speech() {
+        let mut x = vec![0.0001f32; SR];
+        x.extend(tone(500.0, 0.5).iter().map(|v| (*v / 32768.0) as f32));
+        x.extend(vec![0.0f32; SR / 2]);
+        let n = speech_in(&x).len();
+        assert!((SR * 48 / 100..=SR * 54 / 100).contains(&n), "{n}");
+        assert_eq!(speech_in(&[]).len(), 0);
+    }
+
+    /// How sure Ledge is that the WAVs in LEDGE_CLIPS are you, each of your own
+    /// samples against the others.
+    #[test]
+    #[ignore]
+    fn live_identity() {
+        let me = Identity::new().expect("models");
+        let read = |p: &Path| read_wav(p).map(|c| c.iter().map(|v| (*v / 32768.0) as f32).collect::<Vec<f32>>());
+        let own: Vec<_> = sample_files().iter().filter_map(|p| read(p)).collect();
+        for i in 0..own.len() {
+            let others: Vec<_> = own.iter().enumerate().filter(|(k, _)| *k != i).map(|(_, c)| c.clone()).collect();
+            let c = me.centre_of(&others).unwrap();
+            let p = me.printer.print(speech_in(&own[i])).unwrap();
+            println!("OWN {:.3}", p.iter().zip(&c).map(|(a, b)| a * b).sum::<f32>());
+        }
+        let mut s: Vec<f32> = std::env::var("LEDGE_CLIPS").unwrap().split(';').flat_map(|d| std::fs::read_dir(d).unwrap().flatten()).filter_map(|e| me.score(&read(&e.path())?)).collect();
+        s.sort_by(f32::total_cmp);
+        println!("OTHERS {} clips, median {:.3}, highest {:.3}", s.len(), s[s.len() / 2], s[s.len() - 1]);
+    }
+
     /// Scores the samples in %APPDATA%\Ledge\voice and any WAVs in LEDGE_VOICE_NEG.
     /// `cargo test --release --lib voicematch::tests::live_samples -- --ignored --nocapture`
     #[test]
@@ -524,3 +676,4 @@ mod tests {
         }
     }
 }
+

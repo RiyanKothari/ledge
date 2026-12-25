@@ -121,6 +121,14 @@ struct WriterConfig {
     ctc_max_active: i32,
 }
 
+#[repr(C)]
+struct PrintConfig {
+    model: Str,
+    num_threads: i32,
+    debug: i32,
+    provider: Str,
+}
+
 macro_rules! api {
     ($($name:ident = $symbol:literal: fn($($arg:ty),*) $(-> $ret:ty)?;)*) => {
         struct Api { $($name: unsafe extern "C" fn($($arg),*) $(-> $ret)?,)* }
@@ -162,6 +170,14 @@ api! {
     clip_decode = "SherpaOnnxDecodeOfflineStream": fn(Handle, Handle);
     clip_json = "SherpaOnnxGetOfflineStreamResultAsJson": fn(Handle) -> Str;
     clip_json_free = "SherpaOnnxDestroyOfflineStreamResultJson": fn(Str);
+    print_new = "SherpaOnnxCreateSpeakerEmbeddingExtractor": fn(*const PrintConfig) -> Handle;
+    print_free = "SherpaOnnxDestroySpeakerEmbeddingExtractor": fn(Handle);
+    print_dim = "SherpaOnnxSpeakerEmbeddingExtractorDim": fn(Handle) -> i32;
+    print_stream = "SherpaOnnxSpeakerEmbeddingExtractorCreateStream": fn(Handle) -> Handle;
+    print_ready = "SherpaOnnxSpeakerEmbeddingExtractorIsReady": fn(Handle, Handle) -> i32;
+    print_get = "SherpaOnnxSpeakerEmbeddingExtractorComputeEmbedding": fn(Handle, Handle) -> *const f32;
+    print_drop = "SherpaOnnxSpeakerEmbeddingExtractorDestroyEmbedding": fn(*const f32);
+    stream_end = "SherpaOnnxOnlineStreamInputFinished": fn(Handle);
 }
 
 fn dir() -> PathBuf {
@@ -170,6 +186,12 @@ fn dir() -> PathBuf {
         return PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("voice");
     }
     near
+}
+
+/// The ONNX Runtime the speech engine uses (meaning.rs runs its model on it too).
+pub fn runtime() -> Result<windows::Win32::Foundation::HMODULE, String> {
+    api()?;
+    unsafe { windows::Win32::System::LibraryLoader::GetModuleHandleW(&windows::core::HSTRING::from(dir().join("onnxruntime.dll").as_os_str())) }.map_err(|e| e.message())
 }
 
 fn api() -> Result<&'static Api, String> {
@@ -187,7 +209,13 @@ impl Strings {
     }
     /// A model file, or an error naming what's missing (the C side would just abort).
     fn file(&mut self, name: &str) -> Result<Str, String> {
-        let p = dir().join(name);
+        self.path(dir().join(name), name)
+    }
+    /// The same for a downloaded one (models.rs).
+    fn extra(&mut self, name: &str) -> Result<Str, String> {
+        self.path(crate::models::dir().join(name), name)
+    }
+    fn path(&mut self, p: PathBuf, name: &str) -> Result<Str, String> {
         if !p.is_file() {
             return Err(format!("voice\\{name} is missing: reinstall Ledge"));
         }
@@ -215,7 +243,8 @@ const WAKE: [&str; 13] = [
     "▁HE Y ▁LE G E",
     "▁HE Y ▁ ED GE",
 ];
-/// Eager on purpose: ear.rs checks every hit with the second model.
+/// Eager on purpose: ear.rs checks every hit. (Any more so and it fires before
+/// the phrase is over, which hides more than it finds.)
 const BOOST: f32 = 2.0;
 const THRESHOLD: f32 = 0.1;
 
@@ -298,6 +327,23 @@ pub struct Writer {
 unsafe impl Send for Writer {}
 
 impl Writer {
+    /// The big model (Parakeet TDT 0.6B, CC-BY-4.0): downloaded, far more accurate.
+    pub fn big() -> Result<Self, String> {
+        let api = api()?;
+        let mut s = Strings::default();
+        let mut c: WriterConfig = unsafe { std::mem::zeroed() };
+        (c.sample_rate, c.feature_dim) = (RATE, 80);
+        c.model.transducer = [s.extra("words-encoder.onnx")?, s.extra("words-decoder.onnx")?, s.extra("words-joiner.onnx")?];
+        c.model.tokens = s.extra("words-tokens.txt")?;
+        c.model.model_type = s.add("nemo_transducer");
+        c.model.num_threads = 4;
+        c.model.provider = s.add("cpu");
+        c.decoding_method = s.add("greedy_search");
+        let handle = unsafe { (api.writer_new)(&c) };
+        if handle.is_null() { Err("the big speech model didn't load".into()) } else { Ok(Writer { api, handle }) }
+    }
+
+    /// The small one that comes with Ledge.
     pub fn new() -> Result<Self, String> {
         let api = api()?;
         let mut s = Strings::default();
@@ -335,5 +381,99 @@ impl Writer {
 impl Drop for Writer {
     fn drop(&mut self) {
         unsafe { (self.api.writer_free)(self.handle) }
+    }
+}
+
+/// Turns a clip of speech into a voiceprint: clips of the same person point the
+/// same way, whatever was said (WeSpeaker ResNet34).
+pub struct Printer {
+    api: &'static Api,
+    handle: Handle,
+}
+unsafe impl Send for Printer {}
+
+impl Printer {
+    pub fn new() -> Result<Self, String> {
+        let api = api()?;
+        let mut s = Strings::default();
+        let c = PrintConfig { model: s.extra("speaker.onnx")?, num_threads: 1, debug: 0, provider: s.add("cpu") };
+        let handle = unsafe { (api.print_new)(&c) };
+        if handle.is_null() { Err("the voice identity model didn't load".into()) } else { Ok(Printer { api, handle }) }
+    }
+
+    /// Length 1, so a dot product compares two of them. None if the clip is too short.
+    pub fn print(&self, x: &[f32]) -> Option<Vec<f32>> {
+        unsafe {
+            let stream = (self.api.print_stream)(self.handle);
+            (self.api.stream_feed)(stream, RATE, x.as_ptr(), x.len() as i32);
+            (self.api.stream_end)(stream);
+            let mut out = None;
+            if (self.api.print_ready)(self.handle, stream) != 0 {
+                let v = (self.api.print_get)(self.handle, stream);
+                if !v.is_null() {
+                    let mut p = std::slice::from_raw_parts(v, (self.api.print_dim)(self.handle) as usize).to_vec();
+                    (self.api.print_drop)(v);
+                    let len = p.iter().map(|a| a * a).sum::<f32>().sqrt();
+                    p.iter_mut().for_each(|a| *a /= len.max(1e-9));
+                    out = Some(p);
+                }
+            }
+            (self.api.stream_free)(stream);
+            out
+        }
+    }
+}
+
+impl Drop for Printer {
+    fn drop(&mut self) {
+        unsafe { (self.api.print_free)(self.handle) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::voicematch::read_wav;
+    use std::time::Instant;
+
+    fn clips(var: &str) -> Vec<(String, Vec<f32>)> {
+        let mut v: Vec<_> = std::fs::read_dir(std::env::var(var).unwrap()).unwrap().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "wav")).collect();
+        v.sort();
+        v.iter().filter_map(|p| Some((p.file_stem()?.to_string_lossy().to_string(), read_wav(p)?.iter().map(|s| *s as f32 / 32768.0).collect()))).collect()
+    }
+
+    /// What both speech models write down for the WAVs in LEDGE_CLIPS.
+    /// `cargo test --lib speech::tests::live_writers -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn live_writers() {
+        for (name, w) in [("small", Writer::new as fn() -> Result<Writer, String>), ("big", Writer::big)] {
+            let t = Instant::now();
+            let w = w().expect("model");
+            println!("LOAD {name} {:?}, {} MB in use", t.elapsed(), {
+                use windows::Win32::System::{ProcessStatus::*, Threading::GetCurrentProcess};
+                let mut m = PROCESS_MEMORY_COUNTERS::default();
+                unsafe { _ = GetProcessMemoryInfo(GetCurrentProcess(), &mut m, std::mem::size_of_val(&m) as u32) };
+                m.PagefileUsage / 1_000_000
+            });
+            for (f, x) in clips("LEDGE_CLIPS") {
+                let t = Instant::now();
+                let s = w.write(&x);
+                println!("{name}\t{f}\t{}\t{s}", t.elapsed().as_millis());
+            }
+        }
+    }
+
+    /// Voiceprint scores between every pair of WAVs in LEDGE_CLIPS.
+    #[test]
+    #[ignore]
+    fn live_prints() {
+        let p = Printer::new().expect("model");
+        let c: Vec<_> = clips("LEDGE_CLIPS").into_iter().filter_map(|(f, x)| Some((f, p.print(&x)?))).collect();
+        for (i, (f, a)) in c.iter().enumerate() {
+            for (g, b) in &c[i + 1..] {
+                println!("PAIR\t{f}\t{g}\t{:.3}", a.iter().zip(b).map(|(x, y)| x * y).sum::<f32>());
+            }
+        }
     }
 }

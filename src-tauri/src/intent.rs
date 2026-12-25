@@ -36,7 +36,28 @@ pub enum Action {
     Screenshot,
     /// (what the card says, the address to open)
     Go(String, String),
+    /// Put the last change back (volume, brightness, Do Not Disturb, radios).
+    Undo,
     Cancel,
+}
+
+/// "Yes" or "no" to a question Ledge asked.
+pub fn yes_or_no(text: &str) -> Option<bool> {
+    let words: Vec<String> = text.split_whitespace().map(canon).collect();
+    let has = |list: &[&str]| words.iter().any(|w| list.contains(&w.as_str()));
+    if words.is_empty() || words.len() > 6 {
+        return None;
+    }
+    // "No, don't do it" has both; the no counts.
+    if has(&["no", "nope", "nah", "don't", "dont", "not", "cancel", "stop", "never", "wait", "leave"]) {
+        return Some(false);
+    }
+    has(&["yes", "yeah", "yep", "yup", "ya", "yah", "sure", "okay", "ok", "do", "please", "confirm", "right", "correct", "absolutely"]).then_some(true)
+}
+
+/// Ask first: anything that closes, and locking on a guess.
+pub fn ask_first(a: &Action, exact: bool) -> bool {
+    matches!(a, Action::Close(..) | Action::CloseActive) || (!exact && *a == Action::Lock)
 }
 
 /// Commands that interrupt you if Ledge mishears.
@@ -268,6 +289,7 @@ pub fn commands() -> Vec<(&'static str, Action)> {
         (&["show notifications", "open notifications", "notifications", "do i have any messages", "any messages"], Panel("center")),
         (&["control center", "open control center", "show control center", "quick settings"], Panel("control")),
         (&["open ledge settings", "ledge settings", "dock settings"], Settings),
+        (&["undo", "undo that", "undo it", "put it back", "change it back"], Undo),
         (&["cancel", "stop", "never mind", "nevermind", "nothing", "forget it", "go away", "no"], Cancel),
     ];
     groups.into_iter().flat_map(|(ps, a)| ps.iter().map(move |p| (*p, a.clone())).collect::<Vec<_>>()).collect()
@@ -318,6 +340,48 @@ impl Phrasebook {
             }
         }
         None
+    }
+
+    /// `understand`, with the sentence model for whatever the phrasebook doesn't know.
+    pub fn understand_loosely(&self, text: &str, meant: &dyn Fn(&str) -> Option<Action>) -> Option<Understood> {
+        let known = self.understand(text);
+        // "Play my songs in a random order" is a request about the music, not a
+        // song to look up; "how late is it" only looks like "how hot is it".
+        let unsure = match &known {
+            Some(u) => !u.exact || matches!(u.actions[..], [Action::Go(..)] if key(text).starts_with("play ")),
+            None => true,
+        };
+        if !unsure {
+            return known;
+        }
+        if known.as_ref().is_some_and(|u| u.actions.len() == 1) {
+            return meant(text).map(|a| Understood { actions: vec![a], exact: false }).or(known);
+        }
+        // Word for word, then by meaning, then the nearest phrase.
+        let whole = |s: &str| {
+            let (u, m) = match self.understand(s) {
+                Some(u) if u.exact => return Some(u.actions),
+                u => (u, meant(s)),
+            };
+            m.map(|a| vec![a]).or(u.map(|u| u.actions))
+        };
+        // A comma rarely starts another request ("my eyes hurt, make it darker"),
+        // so what follows it only counts when the whole means nothing.
+        let one = |s: &str| whole(s).or_else(|| s.rsplit(',').find_map(|p| whole(p.trim())));
+        // "It's too loud and I need to focus": every part has to be a request.
+        let lower = text.to_lowercase();
+        let parts = lower.replace(" and then ", "|").replace(" and ", "|").replace(" then ", "|");
+        let parts: Vec<&str> = parts.split('|').map(str::trim).filter(|p| !p.is_empty()).collect();
+        if (2..=3).contains(&parts.len()) {
+            if let Some(all) = parts.iter().map(|p| one(p)).collect::<Option<Vec<_>>>() {
+                let mut actions: Vec<Action> = Vec::new();
+                all.into_iter().flatten().for_each(|a| if !actions.contains(&a) && a != Action::Cancel { actions.push(a) });
+                if !actions.is_empty() {
+                    return Some(Understood { actions, exact: false });
+                }
+            }
+        }
+        one(text).or(known.map(|u| u.actions)).map(|actions| Understood { actions, exact: false })
     }
 
     fn one(&self, text: &str) -> Option<(Action, bool)> {
@@ -374,6 +438,9 @@ impl Phrasebook {
             if has(t, &["cancel", "stop", "end", "delete", "clear"]) {
                 return Some(Action::CancelTimer);
             }
+            if has(t, &["left", "remaining"]) {
+                return Some(Action::Ask("timer"));
+            }
             if let Some(s) = duration(t) {
                 return Some(Action::Timer(s));
             }
@@ -391,7 +458,7 @@ impl Phrasebook {
             }
         };
         let by = t.iter().position(|w| *w == "by").and_then(|i| any_number(&t[i..])).filter(|n| *n <= 100);
-        if has(t, &["volume", "sound"]) {
+        if has(t, &["volume", "sound"]) && t.len() <= 8 {
             return match (up, down) {
                 (true, _) if by.is_some() || level().is_none() => Some(Action::VolumeStep(by.unwrap_or(10) as f32 / 100.0)),
                 (_, true) if by.is_some() || level().is_none() => Some(Action::VolumeStep(-(by.unwrap_or(10) as f32) / 100.0)),
@@ -417,7 +484,7 @@ impl Phrasebook {
                 return Some(Action::Radio("bluetooth", on));
             }
         }
-        if has(t, &["weather", "temperature", "forecast", "umbrella"]) && t.len() <= 9 {
+        if has(t, &["weather", "temperature", "forecast", "umbrella"]) && t.len() <= 9 && !has(t, &["was", "were", "told", "said", "he", "she", "they"]) {
             return Some(Action::Ask("weather"));
         }
         None
@@ -536,6 +603,14 @@ mod tests {
     }
 
     #[test]
+    fn hears_yes_and_no() {
+        for (t, want) in [("Yes.", Some(true)), ("Yeah, do it", Some(true)), ("No, don't do it.", Some(false)), ("Nope", Some(false)), ("cancel", Some(false)), ("what time is it", None), ("", None)] {
+            assert_eq!(yes_or_no(t), want, "{t}");
+        }
+        assert!(ask_first(&Action::CloseActive, true) && ask_first(&Action::Lock, false) && !ask_first(&Action::Lock, true));
+    }
+
+    #[test]
     fn hears_the_wake_word_however_it_is_written() {
         assert_eq!(after_wake("Hey Ledge, open WhatsApp.").as_deref(), Some("open WhatsApp."));
         assert_eq!(after_wake("Hey, letch. Pause.").as_deref(), Some("Pause."));
@@ -592,6 +667,58 @@ mod tests {
         assert_eq!(got("play Blinding Lights on Spotify"), vec![Action::Go("Blinding Lights in Spotify".into(), "spotify:search:Blinding%20Lights".into())]);
         assert_eq!(got("play some music"), vec![Action::Media("play")]);
         assert_eq!(got("search"), vec![Action::Panel("launcher")]);
+    }
+
+    fn tag(a: &Action) -> String {
+        match a {
+            Action::Open(n, _) => format!("open {n}"),
+            Action::Close(n, _) => format!("close {n}"),
+            Action::CloseActive => "close active".into(),
+            Action::Media(m) => m.to_string(),
+            Action::Volume(v) => format!("volume {v}"),
+            Action::VolumeStep(d) => if *d > 0.0 { "volume up" } else { "volume down" }.into(),
+            Action::Mute(on) => if *on { "mute" } else { "unmute" }.into(),
+            Action::Dnd(on) => if *on { "dnd on" } else { "dnd off" }.into(),
+            Action::Radio(k, on) => format!("{k} {}", if *on { "on" } else { "off" }),
+            Action::BrightnessStep(d) => if *d > 0 { "brighter" } else { "dimmer" }.into(),
+            Action::Shell("taskManager") => "task manager".into(),
+            Action::Shell(s) | Action::Panel(s) | Action::Ask(s) => s.to_string(),
+            Action::CancelTimer => "cancel timer".into(),
+            Action::Go(..) => "go".into(),
+            other => format!("{other:?}").to_lowercase(),
+        }
+    }
+
+    /// Requests in everyday words, with and without the sentence model.
+    /// testdata/phrases.tsv must stay out of examples.txt, or this proves nothing.
+    /// `LEDGE_MODELS=... cargo test --lib everyday_words -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn live_everyday_words() {
+        let b = book();
+        let file = std::env::var("LEDGE_PHRASES").ok().map(|p| std::fs::read_to_string(p).unwrap());
+        let m = crate::meaning::Meaning::get().expect("models");
+        let t = std::time::Instant::now();
+        let (mut rules, mut both, mut asks, mut wrong, mut quiet, mut idle) = (0, 0, 0, 0, 0, 0);
+        for l in file.as_deref().unwrap_or(include_str!("../testdata/phrases.tsv")).lines() {
+            let (want, said) = l.split_once('\t').unwrap();
+            let got = |u: Option<Understood>| u.map(|u| u.actions.iter().map(tag).collect::<Vec<_>>().join(" + ")).unwrap_or("none".into());
+            let (r, x) = (got(b.understand(said)), got(b.understand_loosely(said, &|s| m.understand(s))));
+            if want == "none" {
+                idle += 1;
+                quiet += usize::from(x == "none");
+            } else {
+                asks += 1;
+                rules += usize::from(r == want);
+                both += usize::from(x == want);
+                wrong += usize::from(x != want && x != "none");
+            }
+            if x != want {
+                println!("MISS\t{said}\twant {want}\tgot {x}\t(rules {r})\t{}", m.explain(said));
+            }
+        }
+        println!("TOTAL requests {asks}: rules {rules}, with meaning {both}, wrong action {wrong}; chatter left alone {quiet}/{idle}; {:?}", t.elapsed());
+        assert!(both * 100 >= asks * 88 && wrong * 100 <= asks * 10 && quiet * 100 >= idle * 80, "the sentence model got worse");
     }
 
     #[test]

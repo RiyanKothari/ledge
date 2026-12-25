@@ -43,7 +43,8 @@ use windows::core::w;
 pub const DOCK: usize = 0;
 pub const PANEL: usize = 1;
 pub const PREVIEW: usize = 2;
-const PANES: usize = 3;
+pub const VOICE: usize = 3;
+const PANES: usize = 4;
 
 /// All lengths below are in DIPs.
 /// How far the frost sits inside the glass's edge.

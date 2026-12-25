@@ -12,6 +12,23 @@ Moonshine tiny English speech model (words-*)
   https://github.com/moonshine-ai/moonshine
   MIT License, in LICENSE-moonshine.txt.
 
+Downloaded when you turn voice on, unchanged from the copies named in each link:
+
+Parakeet TDT 0.6B v2 speech model, by NVIDIA (words-*.onnx)
+  https://huggingface.co/nvidia/parakeet-tdt-0.6b-v2, converted to 8-bit ONNX by the sherpa-onnx project:
+  https://huggingface.co/csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8
+  Creative Commons Attribution 4.0, https://creativecommons.org/licenses/by/4.0/
+
+WeSpeaker VoxCeleb ResNet34-LM voice identity model (speaker.onnx)
+  https://huggingface.co/Wespeaker/wespeaker-voxceleb-resnet34-LM, from
+  https://huggingface.co/csukuangfj/speaker-embedding-models
+  Creative Commons Attribution 4.0, https://creativecommons.org/licenses/by/4.0/
+
+all-MiniLM-L6-v2 sentence model (meaning.onnx, meaning-vocab.txt)
+  https://huggingface.co/sentence-transformers/all-MiniLM-L6-v2, converted to 8-bit ONNX:
+  https://huggingface.co/Xenova/all-MiniLM-L6-v2
+  Apache License 2.0, below.
+
 ----------------------------------------------------------------------
 MIT License
 
